@@ -26,7 +26,8 @@ PARTS = ["表", "裏", "表そで", "裏そで", "背"]   # 設定欄に並べ�
 STEM = "{元}"   # 名前の欄で、元のファイル名（拡張子なし）に置き換わる部分
 DEFAULT_PARTS = {p: {"save": p != "背", "name": f"{STEM}_{p}"} for p in PARTS}
 BOOK_MM = 180   # 解像度が分からないときに仮定するカバーの高さ
-DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "join_auto": True}   # {前}{後} は元の2ページの名前
+DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "join_auto": True,   # {前}{後} は元の2ページの名前
+                   "jpeg_quality": 100}
 SETTINGS = Path(__file__).with_name("jisui_tools_settings.json")
 # 縦線6本と横線2本の初期位置（画像の幅と高さに対する比率）
 DEFAULT_X = [0.0, 0.205, 0.482, 0.518, 0.795, 1.0]
@@ -122,8 +123,8 @@ def output_paths(templates, src_path, out_dir):
         n += 1
 
 
-def save_parts(parts, meta, paths):
-    """元の形式で paths（部位名: 保存先）に保存する。"""
+def save_parts(parts, meta, paths, quality=100):
+    """元の形式で paths（部位名: 保存先）に保存する。quality はJPEGの品質（1〜100）。"""
     fmt = meta["format"]
     opts = {}
     if meta["dpi"]:
@@ -131,7 +132,7 @@ def save_parts(parts, meta, paths):
     if meta["icc"]:
         opts["icc_profile"] = meta["icc"]
     if fmt == "JPEG":
-        opts.update(quality=95, subsampling=0)
+        opts.update(quality=quality, subsampling=0)
     elif fmt == "WEBP":
         opts["quality"] = 95
     elif fmt == "TIFF":
@@ -174,6 +175,9 @@ def load_options():
         cut = saved.get("cut_mm")
         if isinstance(cut, (int, float)) and not isinstance(cut, bool) and 0 <= cut <= 20:
             options["cut_mm"] = float(cut)
+        quality = saved.get("jpeg_quality")
+        if type(quality) is int and 1 <= quality <= 100:
+            options["jpeg_quality"] = quality
         if isinstance(saved.get("join_name"), str):
             options["join_name"] = saved["join_name"]
     except (OSError, ValueError, AttributeError):
@@ -804,6 +808,9 @@ class App:
         self.out_dir = None       # None なら元画像の横の「分割」フォルダー
 
         options = load_options()
+        self.quality = options["jpeg_quality"]   # JPEGの保存品質。2つのタブで共通
+        self.quality_text = tk.StringVar(value=str(self.quality))
+        self.quality_text.trace_add("write", self.on_quality)
         self.book = ttk.Notebook(root, takefocus=False)
         self.book.pack(fill="both", expand=True)
         page = ttk.Frame(self.book)
@@ -848,7 +855,7 @@ class App:
         self.cut_text.trace_add("write", self.on_cut)
 
         self.status = tk.StringVar(value="カバーの画像をウィンドウにドロップするか、「画像を開く」から選んでください（複数可）")
-        ttk.Label(page, textvariable=self.status, padding=(10, 6)).pack(side="bottom", fill="x")
+        self.add_status(page, self)
 
         side = ttk.Frame(page, padding=(8, 0))
         side.pack(side="right", fill="y")
@@ -896,6 +903,24 @@ class App:
         self.poll_id = root.after(100, self.poll_drop)
         if files:
             self.set_files(files)
+
+    def add_status(self, parent, tab):
+        """タブの一番下に、状態の表示とJPEGの品質の欄を置く。"""
+        row = ttk.Frame(parent, padding=(10, 4))
+        row.pack(side="bottom", fill="x")
+        ttk.Label(row, text="%").pack(side="right")
+        spin = ttk.Spinbox(row, textvariable=self.quality_text, from_=1, to=100, increment=1, width=4)
+        spin.pack(side="right", padx=4)
+        spin.bind("<Return>", lambda e: tab.cv.focus_set())   # 保存はせず、画像側に戻るだけ
+        spin.bind("<FocusOut>", lambda e: self.quality_text.set(str(self.quality)))
+        ttk.Label(row, text="JPEGの保存品質").pack(side="right", padx=(16, 0))
+        ttk.Label(row, textvariable=tab.status).pack(side="left")
+
+    def on_quality(self, *_):
+        """品質の入力を読む。1〜100の整数でない間は直前の値を使う。"""
+        text = self.quality_text.get()
+        if text.isascii() and text.isdigit() and 1 <= int(text) <= 100:
+            self.quality = int(text)
 
     def on_book_focus(self, _):
         """タブを押した後も、矢印キーとEnterを画像側で受ける。"""
@@ -952,7 +977,7 @@ class App:
     def store(self):
         store_settings({p: {"save": self.part_on[p].get(), "name": self.part_name[p].get()} for p in PARTS},
                        {"auto": self.auto.get(), "cut_mm": self.cut_mm, "join_name": self.join.name.get(),
-                        "join_auto": self.join.auto.get()})
+                        "join_auto": self.join.auto.get(), "jpeg_quality": self.quality})
 
     def close(self):
         self.store()
@@ -1045,7 +1070,7 @@ class App:
         self.store()
         try:
             parts = split_image(self.img, self.xs, self.ys, self.binding.get(), chosen, self.cut())
-            paths = save_parts(parts, self.meta, output_paths(chosen, src, self.target_dir()))
+            paths = save_parts(parts, self.meta, output_paths(chosen, src, self.target_dir()), self.quality)
         except Exception as e:
             messagebox.showerror("カバー分割", f"保存できませんでした。\n{e}")
             return
@@ -1350,7 +1375,7 @@ class JoinPane:
         ttk.Label(bar2, textvariable=self.note, foreground="#b35900").pack(side="left")
 
         self.status = tk.StringVar(value="ページの画像かフォルダーをウィンドウにドロップするか、「ページを開く」から2枚以上選んでください")
-        ttk.Label(self.frame, textvariable=self.status, padding=(10, 6)).pack(side="bottom", fill="x")
+        app.add_status(self.frame, self)
 
         side = ttk.Frame(self.frame, padding=(8, 0))
         side.pack(side="right", fill="y")
@@ -1553,7 +1578,8 @@ class JoinPane:
             if meta["compression"] in ("group3", "group4") and left.mode != "1":
                 meta["compression"] = "tiff_lzw"
             joined = join_pages(left, right, self.trim, self.tops, self.crop)
-            path = save_parts({"見開き": joined}, meta, output_paths(template, src, self.target_dir()))[0]
+            path = save_parts({"見開き": joined}, meta, output_paths(template, src, self.target_dir()),
+                              self.app.quality)[0]
         except Exception as e:
             messagebox.showerror("見開き結合", f"保存できませんでした。\n{e}")
             return
