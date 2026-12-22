@@ -1,0 +1,11 @@
+# 自分の設定（ツールが自動で作る）
+jisui_tools_settings.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 出力した画像
+分割/
+結合/
