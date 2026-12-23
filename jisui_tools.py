@@ -33,7 +33,7 @@ BOOK_MM = 180   # 解像度が分からないときに仮定するカバーの�
 DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "join_auto": True,   # {前}{後} は元の2ページの名前
                    "jpeg_quality": 100, "skew_min": 0.3,
                    "skew_trim": True,   # 傾きを直してできるすき間を、切り落とすか（False なら端を引き延ばして埋める）
-                   "place": "move"}   # 保存方法。PLACES のどれか
+                   "place": "move"}   # 保存方法。PLACES のどれか。読み込むと、タブごとの辞書になる
 # 保存方法を選ぶ欄の文字。{} は、変換前の画像を移すフォルダー（KEEP）の名前
 PLACES = {"move": "元の画像と入れ替え（元は「{}」へ）", "stay": "元の画像と同じ場所に保存（元も残す）",
           "separate": "別のフォルダーに保存（元も残す）"}
@@ -234,16 +234,21 @@ def load_settings():
 
 
 def load_options():
-    options = dict(DEFAULT_OPTIONS)
+    options = dict(DEFAULT_OPTIONS, place=dict.fromkeys(KEEP, DEFAULT_OPTIONS["place"]))
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
         for key in ("auto", "join_auto", "skew_trim"):
             if isinstance(saved.get(key), bool):
                 options[key] = saved[key]
-        if isinstance(saved.get("in_place"), bool):   # 置き方が2つだったときの設定
-            options["place"] = "move" if saved["in_place"] else "separate"
-        if isinstance(saved.get("place"), str) and saved["place"] in PLACES:
-            options["place"] = saved["place"]
+        places = saved.get("place")
+        if isinstance(saved.get("in_place"), bool) and places is None:   # 以前の、全部のタブで共通だったときの設定
+            places = "move" if saved["in_place"] else "separate"
+        for tab in KEEP:
+            place = places.get(tab) if isinstance(places, dict) else places
+            if isinstance(place, str) and place in PLACES:
+                options["place"][tab] = place
+        if options["place"]["傾き補正"] == "stay":   # 直した画像は必ず元と同じ名前になるので、残せない
+            options["place"]["傾き補正"] = "move"
         cut = saved.get("cut_mm")
         if isinstance(cut, (int, float)) and not isinstance(cut, bool) and 0 <= cut <= 20:
             options["cut_mm"] = float(cut)
@@ -1047,10 +1052,8 @@ class App:
         self.quality = options["jpeg_quality"]   # JPEGの保存品質。どのタブでも共通
         self.quality_text = tk.StringVar(value=str(self.quality))
         self.quality_text.trace_add("write", self.on_quality)
-        self.place = tk.StringVar(value=options["place"])   # 保存方法（PLACES のどれか）。どのタブでも共通
-        self.place.trace_add("write", self.on_place)
-        self.place_boxes = []     # 各タブの、保存方法を選ぶ欄の表示を直す関数
-        self.out_buttons = []     # 「保存先…」のボタン。別のフォルダーに保存するときだけ使える
+        self.place = {tab: tk.StringVar(value=v) for tab, v in options["place"].items()}   # タブごとの保存方法
+        self.out_buttons = {}     # タブごとの「保存先…」のボタン。別のフォルダーに保存するときだけ使える
         self.book = ttk.Notebook(root, takefocus=False)
         self.book.pack(fill="both", expand=True)
         page = ttk.Frame(self.book)
@@ -1065,7 +1068,7 @@ class App:
         bar = ttk.Frame(page, padding=8)
         bar.pack(fill="x")
         ttk.Button(bar, text="画像を開く", command=self.open_dialog).pack(side="left")
-        self.add_out_button(bar, self.choose_out)
+        self.add_out_button(bar, self.choose_out, "カバー分割")
         for b, label in (("右綴じ", "右綴じ（縦書き）"), ("左綴じ", "左綴じ（横書き）")):
             ttk.Radiobutton(bar, text=label, value=b, variable=self.binding,
                             command=self.redraw).pack(side="left", padx=4)
@@ -1146,31 +1149,24 @@ class App:
         if files:
             self.set_files(files)
 
-    def add_out_button(self, bar, command):
-        button = ttk.Button(bar, text="保存先…", command=command, state="disabled" if self.in_place() else "normal")
+    def add_out_button(self, bar, command, tab_name):
+        button = ttk.Button(bar, text="保存先…", command=command,
+                            state="disabled" if self.in_place(tab_name) else "normal")
         button.pack(side="left", padx=(6, 16))
-        self.out_buttons.append(button)
+        self.out_buttons[tab_name] = button
 
-    def in_place(self):
+    def in_place(self, tab_name):
         """成果物を元のフォルダーに置く設定か。"""
-        return self.place.get() != "separate"
+        return self.place[tab_name].get() != "separate"
 
-    def stay(self):
+    def stay(self, tab_name):
         """名前が重ならない限り、変換前の画像を移さない設定か。"""
-        return self.place.get() == "stay"
-
-    def on_place(self, *_):
-        for button in self.out_buttons:
-            button.config(state="disabled" if self.in_place() else "normal")
-        for show in self.place_boxes:
-            show()
-        for tab in (self, self.join, self.skew):
-            tab.update_status()
+        return self.place[tab_name].get() == "stay"
 
     def place_note(self, tab_name, src, folder):
         """保存先の説明。folder は、別のフォルダーに保存するときの保存先。"""
-        if self.in_place():
-            note = f"（名前が同じ元の画像は「{KEEP[tab_name]}」へ）" if self.stay() and tab_name != "傾き補正" else ""
+        if self.in_place(tab_name):
+            note = f"（名前が同じ元の画像は「{KEEP[tab_name]}」へ）" if self.stay(tab_name) else ""
             return f"保存先：{home_dir(src)}{note}"
         return f"保存先：{folder}"
 
@@ -1195,24 +1191,26 @@ class App:
         ttk.Label(row, text="JPEGの保存品質").pack(side="right", padx=(12, 0))
         texts = {k: v.format(KEEP[tab_name]) for k, v in PLACES.items()}
         if tab_name == "傾き補正":   # 直した画像は必ず元と同じ名前になるので、「同じ場所に残す」はできない
-            texts["stay"] = texts["move"]
-        box = ttk.Combobox(row, values=list(dict.fromkeys(texts.values())), state="readonly", width=36, takefocus=False)
+            del texts["stay"]
+        box = ttk.Combobox(row, values=list(texts.values()), state="readonly", width=36, takefocus=False)
         box.pack(side="right", padx=(4, 0))
         ttk.Label(row, text="保存方法").pack(side="right", padx=(12, 0))
 
-        def show():
-            box.set(texts[self.place.get()])
-            box.selection_clear()
+        place = self.place[tab_name]
+        box.set(texts[place.get()])
+
+        def show(*_):
+            box.set(texts[place.get()])
+            self.out_buttons[tab_name].config(state="disabled" if self.in_place(tab_name) else "normal")
+            tab.update_status()
 
         def choose(_):
-            if box.get() != texts[self.place.get()]:
-                self.place.set(next(k for k, v in texts.items() if v == box.get()))
+            place.set(list(texts)[box.current()])
             box.selection_clear()
             tab.cv.focus_set()
 
+        place.trace_add("write", show)
         box.bind("<<ComboboxSelected>>", choose)
-        self.place_boxes.append(show)
-        show()
         ttk.Label(row, textvariable=tab.status).pack(side="left")
 
     def on_quality(self, *_):
@@ -1262,7 +1260,7 @@ class App:
             return
         src = self.files[self.index]
         problem = check_names(chosen, src)
-        paths = {} if problem else output_paths(chosen, src, self.target_dir(), [src] if self.in_place() else ())
+        paths = {} if problem else output_paths(chosen, src, self.target_dir(), [src] if self.in_place("カバー分割") else ())
         for p in chosen:
             own = check_names({p: chosen[p]}, src)
             if own:
@@ -1278,7 +1276,7 @@ class App:
                        {"auto": self.auto.get(), "cut_mm": self.cut_mm, "join_name": self.join.name.get(),
                         "join_auto": self.join.auto.get(), "jpeg_quality": self.quality,
                         "skew_min": self.skew.limit, "skew_trim": self.skew.trim.get(),
-                        "place": self.place.get()})
+                        "place": {tab: v.get() for tab, v in self.place.items()}})
 
     def close(self):
         if not self.skew.close():
@@ -1311,7 +1309,7 @@ class App:
 
     def target_dir(self):
         src = self.files[self.index]
-        return home_dir(src) if self.in_place() else self.out_dir or src.parent / "分割"
+        return home_dir(src) if self.in_place("カバー分割") else self.out_dir or src.parent / "分割"
 
     def show(self, index):
         self.remember()
@@ -1374,9 +1372,9 @@ class App:
         self.store()
         try:
             parts = split_image(self.img, self.xs, self.ys, self.binding.get(), chosen, self.cut())
-            if self.in_place():
+            if self.in_place("カバー分割"):
                 paths, moved = save_in_place(parts, self.meta, chosen, [src], KEEP["カバー分割"], self.quality,
-                                             self.stay())
+                                             self.stay("カバー分割"))
                 self.moved(moved)
             else:
                 paths = save_parts(parts, self.meta, output_paths(chosen, src, self.target_dir()), self.quality)
@@ -1661,7 +1659,7 @@ class JoinPane:
         bar = ttk.Frame(self.frame, padding=8)
         bar.pack(fill="x")
         ttk.Button(bar, text="ページを開く", command=self.open_dialog).pack(side="left")
-        app.add_out_button(bar, self.choose_out)
+        app.add_out_button(bar, self.choose_out, "見開き結合")
         self.out_dir = None       # None なら元画像の横の「結合」フォルダー
         for b, label in (("右綴じ", "右綴じ（先のページが右）"), ("左綴じ", "左綴じ（先のページが左）")):
             ttk.Radiobutton(bar, text=label, value=b, variable=app.binding, command=app.redraw).pack(side="left", padx=4)
@@ -1783,7 +1781,7 @@ class JoinPane:
 
     def target_dir(self):
         src = self.files[self.index]
-        return home_dir(src) if self.app.in_place() else self.out_dir or src.parent / "結合"
+        return home_dir(src) if self.app.in_place("見開き結合") else self.out_dir or src.parent / "結合"
 
     def follow(self, paths):
         """移された画像を追う。同じ場所に直した画像が置かれていれば、そちらを読み直す。"""
@@ -1879,7 +1877,7 @@ class JoinPane:
         src, template = self.files[self.index], self.template()
         text = "使えない名前です" if check_names(template, src) else \
             "→ " + output_paths(template, src, self.target_dir(),
-                                self.files[self.index:self.index + 2] if self.app.in_place() else ())["見開き"].name
+                                self.files[self.index:self.index + 2] if self.app.in_place("見開き結合") else ())["見開き"].name
         self.name_info.set(text if len(text) <= 34 else text[:14] + "…" + text[-19:])
 
     def save(self):
@@ -1898,9 +1896,9 @@ class JoinPane:
             if meta["compression"] in ("group3", "group4") and left.mode != "1":
                 meta["compression"] = "tiff_lzw"
             joined = join_pages(left, right, self.trim, self.tops, self.crop)
-            if self.app.in_place():
+            if self.app.in_place("見開き結合"):
                 paths, moved = save_in_place({"見開き": joined}, meta, template, self.files[self.index:self.index + 2],
-                                             KEEP["見開き結合"], self.app.quality, self.app.stay())
+                                             KEEP["見開き結合"], self.app.quality, self.app.stay("見開き結合"))
                 self.app.moved(moved)
             else:
                 paths = save_parts({"見開き": joined}, meta, output_paths(template, src, self.target_dir()),
@@ -2243,7 +2241,7 @@ class SkewPane:
         bar = ttk.Frame(self.frame, padding=8)
         bar.pack(fill="x")
         ttk.Button(bar, text="ページを開く", command=self.open_dialog).pack(side="left")
-        app.add_out_button(bar, self.choose_out)
+        app.add_out_button(bar, self.choose_out, "傾き補正")
         ttk.Button(bar, text="表示中を全部選ぶ", command=lambda: self.check_all(True)).pack(side="left")
         ttk.Button(bar, text="全部外す", command=lambda: self.check_all(False)).pack(side="left", padx=6)
         self.save_text = tk.StringVar(value="選んだページを直して保存 (Enter)")
@@ -2695,6 +2693,10 @@ class SkewPane:
     def draw_view(self):
         self.view.delete("all")
         w, h = self.view.winfo_width(), self.view.winfo_height()
+        if not self.pages:
+            self.view.create_text(w / 2, h / 2, fill="#ccc", justify="center", font=("Yu Gothic UI", 20),
+                                  text="ここにページの画像か\nフォルダーをドロップ")
+            return
         if self.index is None or w < 50 or h < 50:
             return
         page, img = self.pages[self.index], self.detail()
@@ -2897,7 +2899,7 @@ class SkewPane:
     def save(self):
         if self.job or not self.pages:
             return
-        in_place = self.app.in_place()
+        in_place = self.app.in_place("傾き補正")
         chosen = [(i, p["path"], p["angle"], self.crop(p), None if in_place else self.out_dir or p["path"].parent / "傾き補正")
                   for i, p in enumerate(self.pages) if p["on"]]
         if not chosen:
