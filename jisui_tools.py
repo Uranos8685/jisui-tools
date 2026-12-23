@@ -1,14 +1,18 @@
-"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きの2ページを結合する。"""
+"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きの2ページを結合し、ページの傾きを直す。"""
 import ctypes
 import io
 import json
+import os
 import re
 import sys
+import threading
+import time
 import tkinter as tk
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 import numpy as np
 from PIL import Image, ImageCms, ImageOps, ImageTk
@@ -27,7 +31,13 @@ STEM = "{元}"   # 名前の欄で、元のファイル名（拡張子なし）�
 DEFAULT_PARTS = {p: {"save": p != "背", "name": f"{STEM}_{p}"} for p in PARTS}
 BOOK_MM = 180   # 解像度が分からないときに仮定するカバーの高さ
 DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "join_auto": True,   # {前}{後} は元の2ページの名前
-                   "jpeg_quality": 100}
+                   "jpeg_quality": 100, "skew_min": 0.3,
+                   "skew_trim": True,   # 傾きを直してできるすき間を、切り落とすか（False なら端を引き延ばして埋める）
+                   "place": "move"}   # 保存方法。PLACES のどれか
+# 保存方法を選ぶ欄の文字。{} は、変換前の画像を移すフォルダー（KEEP）の名前
+PLACES = {"move": "元の画像と入れ替え（元は「{}」へ）", "stay": "元の画像と同じ場所に保存（元も残す）",
+          "separate": "別のフォルダーに保存（元も残す）"}
+KEEP = {"カバー分割": "分割前", "見開き結合": "結合前", "傾き補正": "傾き補正前"}
 SETTINGS = Path(__file__).with_name("jisui_tools_settings.json")
 # 縦線6本と横線2本の初期位置（画像の幅と高さに対する比率）
 DEFAULT_X = [0.0, 0.205, 0.482, 0.518, 0.795, 1.0]
@@ -111,20 +121,20 @@ def check_names(templates, src_path):
     return None
 
 
-def output_paths(templates, src_path, out_dir):
-    """{部位名: 保存先}。同名ファイルがあれば、全部の末尾に同じ番号を付ける。"""
+def output_paths(templates, src_path, out_dir, leaving=()):
+    """{部位名: 保存先}。同名ファイルがあれば、全部の末尾に同じ番号を付ける。leaving はこれから移すファイル。"""
     n = 1
     while True:
         tag = "" if n == 1 else f" ({n})"
         paths = {k: Path(out_dir) / f"{file_stem(t, src_path)}{tag}{Path(src_path).suffix}"
                  for k, t in templates.items()}
-        if not any(p.exists() for p in paths.values()):
+        if not any(p.exists() and p not in leaving for p in paths.values()):
             return paths
         n += 1
 
 
-def save_parts(parts, meta, paths, quality=100):
-    """元の形式で paths（部位名: 保存先）に保存する。quality はJPEGの品質（1〜100）。"""
+def encode_parts(parts, meta, quality=100):
+    """{部位名: 元の形式に変換したデータ} を返す。quality はJPEGの品質（1〜100）。"""
     fmt = meta["format"]
     opts = {}
     if meta["dpi"]:
@@ -144,12 +154,70 @@ def save_parts(parts, meta, paths, quality=100):
         buf = io.BytesIO()
         im.save(buf, format=fmt, **opts)
         encoded[name] = buf.getvalue()
+    return encoded
+
+
+def save_parts(parts, meta, paths, quality=100):
+    """元の形式で paths（部位名: 保存先）に保存する。"""
+    encoded = encode_parts(parts, meta, quality)
     for p in paths.values():
         p.parent.mkdir(parents=True, exist_ok=True)
     for name, data in encoded.items():   # 全部の変換に成功してから書き出す
         with open(paths[name], "xb") as f:
             f.write(data)
     return list(paths.values())
+
+
+def is_kept(path):
+    """変換前の画像を移したフォルダーに、すでに入っているか。"""
+    return Path(path).parent.name in KEEP.values()
+
+
+def home_dir(path):
+    """元の画像があったフォルダー。すでに「分割前」などへ移してあれば、その1つ上。"""
+    folder = Path(path).parent
+    return folder.parent if is_kept(path) else folder
+
+
+def save_in_place(parts, meta, templates, sources, keep, quality=100, stay=False):
+    """成果物を元のフォルダーに保存し、変換前の画像 sources を、その中の keep フォルダーへ移す。
+
+    stay なら、成果物と同じ名前になる画像だけを移し、ほかは元の場所に残す。
+    戻り値は (保存したパスの一覧, {元のパス: 移した先})。途中で失敗したら、全部を元に戻す。
+    """
+    encoded = encode_parts(parts, meta, quality)
+    home = home_dir(sources[0])
+    temps, moved, done, made = {}, {}, [], []
+    try:
+        for i, (name, data) in enumerate(encoded.items()):   # 容量不足などは、元の画像を動かす前に分かるようにする
+            temp = home / f"~jisui_{os.getpid()}_{threading.get_ident()}_{i}.tmp"
+            with open(temp, "xb") as f:
+                temps[name] = temp
+                f.write(data)
+        names = output_paths(templates, sources[0], home, sources).values()
+        for src in dict.fromkeys(sources):
+            if is_kept(src) or (stay and src not in names):   # 移してある画像からの保存し直しか、残す画像
+                continue
+            folder = src.parent / keep
+            if not folder.exists():
+                folder.mkdir()
+                made.append(folder)
+            dst = output_paths({"": STEM}, src, folder)[""]
+            src.rename(dst)
+            moved[src] = dst
+        paths = output_paths(templates, sources[0], home)
+        for name, temp in temps.items():
+            temp.rename(paths[name])   # Windowsでは、同じ名前のファイルがあれば上書きせずに失敗する
+            done.append(paths[name])
+    except BaseException:
+        for p in [*done, *temps.values()]:
+            p.unlink(missing_ok=True)
+        for src, dst in moved.items():
+            dst.rename(src)
+        for folder in made:
+            folder.rmdir()
+        raise
+    return done, moved
 
 
 def load_settings():
@@ -169,12 +237,19 @@ def load_options():
     options = dict(DEFAULT_OPTIONS)
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        for key in ("auto", "join_auto"):
+        for key in ("auto", "join_auto", "skew_trim"):
             if isinstance(saved.get(key), bool):
                 options[key] = saved[key]
+        if isinstance(saved.get("in_place"), bool):   # 置き方が2つだったときの設定
+            options["place"] = "move" if saved["in_place"] else "separate"
+        if isinstance(saved.get("place"), str) and saved["place"] in PLACES:
+            options["place"] = saved["place"]
         cut = saved.get("cut_mm")
         if isinstance(cut, (int, float)) and not isinstance(cut, bool) and 0 <= cut <= 20:
             options["cut_mm"] = float(cut)
+        skew = saved.get("skew_min")
+        if isinstance(skew, (int, float)) and not isinstance(skew, bool) and 0.1 <= skew <= 5:
+            options["skew_min"] = float(skew)
         quality = saved.get("jpeg_quality")
         if type(quality) is int and 1 <= quality <= 100:
             options["jpeg_quality"] = quality
@@ -725,6 +800,167 @@ def find_folds(img, box, prior=None):
             "sure": [bool(whole and g >= 0.3) for g in gaps], "skew": deg, "weak": not whole}
 
 
+# ---- 傾きの検知と補正（画面とは独立） ----
+
+SKEW_MAX = 5.0    # 自動で調べる傾きの範囲（度）
+SURE, MAYBE, UNKNOWN = "確か", "候補", "判定できない"
+
+
+def _skew_curves(a, angles):
+    """a を縦に3つ、横に2つに分け、各区画で「縦の線がそろう度合い」を角度ごとに求める。
+
+    戻り値は (区画, 角度) の配列。小さすぎる区画は0のまま。
+    """
+    h, w = a.shape
+    out = np.zeros((6, len(angles)))
+    slopes = -np.tan(np.radians(angles))
+    for b in range(6):
+        i, j = divmod(b, 2)
+        part = a[h * i // 3: h * (i + 1) // 3, w * j // 2: w * (j + 1) // 2]
+        n, m = part.shape[0] // 12, part.shape[1]
+        if n < 8 or m < 60:
+            continue
+        # 12行ずつの平均を、角度に応じて横へずらしながら足す。そろっているほど濃淡の差が大きい。
+        # 補間でぼける量が角度によって変わると偽の山ができるため、フーリエ変換で正確にずらす
+        rows = part[: n * 12].reshape(n, 12, m).mean(axis=1)
+        ramp = np.clip(np.minimum(np.arange(m) + 1, np.arange(m)[::-1] + 1) / 30, 0, 1)
+        spec = np.fft.rfft((rows - rows.mean()) * ramp, axis=1)
+        freq = np.fft.rfftfreq(m)
+        gain = (2 * np.sin(2 * np.pi * freq) * np.cos(np.pi * freq) ** 2) ** 2   # 2画素離れた所との差と、軽いぼかし
+        gain *= np.exp(-(freq / 0.06) ** 4)   # トーンの網点は紙とずれて貼られていることがあるので、細かい周期は見ない
+        y = (np.arange(n) + 0.5 - n / 2) * 12
+        for k, s in enumerate(slopes):
+            line = (spec * np.exp(2j * np.pi * s * y[:, None] * freq)).sum(axis=0) / n
+            out[b, k] = 2 * (np.abs(line) ** 2 * gain).sum() / m ** 2
+    return out
+
+
+def _peak(angles, curve):
+    """山の頂上の角度を、両隣を通る放物線で細かく求める。"""
+    i = int(curve.argmax())
+    if 0 < i < len(curve) - 1:
+        a, b, c = curve[i - 1: i + 2]
+        if a - 2 * b + c < 0:
+            return float(angles[i] + (a - c) / 2 / (a - 2 * b + c) * (angles[1] - angles[0]))
+    return float(angles[i])
+
+
+def find_skew(img):
+    """ページの傾きを調べる。戻り値は (角度, 判定)。角度は時計回り（右への傾き）が正で、判定できなければ 0。
+
+    縦の並び（縦書きの行、コマの縦枠）と横の並びを、それぞれ6区画で調べる。
+    斜めのコマや集中線につられないよう、多くの区画で同じ角度になったものを採用する。
+    """
+    if img.mode.startswith("I;16"):
+        img = Image.fromarray((np.asarray(img) >> 8).astype(np.uint8))
+    elif img.mode in ("P", "PA", "RGBA", "LA"):
+        img = img.convert("RGBA")
+        img = Image.alpha_composite(Image.new("RGBA", img.size, "white"), img)
+    k = min(1.0, 1500 / max(img.size))
+    gray = img.convert("L").resize((max(1, round(img.width * k)), max(1, round(img.height * k))),
+                                   Image.Resampling.BICUBIC)
+    a = 255 - np.asarray(gray, np.float32)
+    my, mx = round(a.shape[0] * 0.05), round(a.shape[1] * 0.06)   # 紙の端や、写り込んだ縁は見ない
+    a = a[my: a.shape[0] - my, mx: a.shape[1] - mx]
+
+    # 0.25度おきに大まかに探し、見つけた角度の周りを0.05度おきに調べ直す
+    wide = np.arange(-SKEW_MAX - 0.5, SKEW_MAX + 0.51, 0.25)
+    curves = np.concatenate([_skew_curves(a, wide), _skew_curves(a.T, -wide)])
+    base, top = np.median(curves, axis=1), curves.max(axis=1)
+    sharp = np.where(top > 0.3, top / np.maximum(base, 0.045) - 1, 0)   # 山の鋭さ。無地なら0
+    use = sharp > 0.35
+    if use.sum() < 2:
+        return 0.0, UNKNOWN
+    weight = np.where(use, np.minimum(sharp, 2.0), 0)[:, None]
+    first = _peak(wide, (((curves - base[:, None]) / (top - base).clip(1e-9)[:, None]).clip(0) * weight).sum(axis=0))
+    good = use & (np.abs(wide[curves.argmax(axis=1)] - first) <= 0.4)
+    if not good.any():
+        return 0.0, UNKNOWN
+    fine = np.arange(first - 0.5, first + 0.51, 0.05)
+    curves = np.concatenate([_skew_curves(a, fine), _skew_curves(a.T, -fine)])
+    low = curves.min(axis=1, keepdims=True)
+    curves = (curves - low) / (curves.max(axis=1, keepdims=True) - low).clip(1e-9)
+    angle = _peak(fine, (curves * weight * good[:, None]).sum(axis=0))
+    agree = good & (np.abs(np.array([_peak(fine, c) for c in curves]) - angle) <= 0.2)
+    share = agree.sum() / use.sum()
+    if abs(angle) <= SKEW_MAX and agree.sum() >= 4 and share >= 0.6:
+        return round(angle, 2), SURE
+    if abs(angle) <= SKEW_MAX and agree.sum() >= 2 and share >= 0.35:
+        return round(angle, 2), MAYBE
+    return 0.0, UNKNOWN
+
+
+def upright_size(w, h, angle):
+    """w×h の画像を angle 度回したとき、画素のない部分を含まない、いちばん大きな長方形の (幅, 高さ)。"""
+    sin, cos = abs(np.sin(np.radians(angle))), abs(np.cos(np.radians(angle)))
+    if min(w, h) <= 2 * sin * cos * max(w, h):   # 細長い画像。長い辺の2本だけに接する
+        half = min(w, h) / 2
+        return (half / sin, half / cos) if w >= h else (half / cos, half / sin)
+    return (w * cos - h * sin) / (cos * cos - sin * sin), (h * cos - w * sin) / (cos * cos - sin * sin)
+
+
+def auto_crop(w, h, angle):
+    """傾きを直した画像から、画素のない部分をなくすために切り落とす幅（左, 上, 右, 下）。"""
+    if not angle:
+        return 0, 0, 0, 0
+    keep_w, keep_h = upright_size(w, h, angle)
+    x, y = int(np.ceil((w - keep_w) / 2)) + 1, int(np.ceil((h - keep_h) / 2)) + 1   # 縁のにじみを避けて1画素内側
+    x, y = max(0, min(x, (w - 1) // 2)), max(0, min(y, (h - 1) // 2))
+    return x, y, x, y
+
+
+def straighten(img, angle, crop=None):
+    """時計回りに angle 度傾いた画像を直し、crop（左, 上, 右, 下）の幅を切り落とす。
+
+    crop が None なら、回してできる画素のない部分が入らないように切り落とす。
+    切り落とさずに残った画素のない部分は、端の色を引き延ばして埋める。
+    """
+    mode, (w, h) = img.mode, img.size
+    left, top, right, bottom = auto_crop(w, h, angle) if crop is None else crop
+    if not angle:
+        return img.crop((left, top, w - right, h - bottom))
+    if mode == "1":
+        img = img.convert("L")
+    elif mode in ("P", "PA", "LA"):
+        img = img.convert("RGBA" if mode != "P" or "transparency" in img.info else "RGB")
+    a = np.asarray(img)
+    if mode.startswith("I"):   # 16ビットのグレー
+        a = a.astype(np.float32)
+    pad = int(np.ceil(np.sin(np.radians(abs(angle))) * max(w, h) / 2)) + 3
+    a = np.pad(a, ((pad, pad), (pad, pad)) + ((0, 0),) * (a.ndim - 2), mode="edge")
+    out = Image.fromarray(a, img.mode if a.ndim == 3 else None).rotate(angle, Image.Resampling.BICUBIC)
+    out = out.crop((pad + left, pad + top, pad + w - right, pad + h - bottom))
+    if mode == "1":
+        return out.point(lambda v: 255 if v >= 128 else 0).convert("1", dither=Image.Dither.NONE)
+    if mode.startswith("I"):
+        return Image.fromarray(np.clip(np.rint(np.asarray(out)), 0, 65535).astype(np.uint16))
+    return out
+
+
+def shrink(img, size):
+    """画面に出すため、size に収まるRGB画像にする。"""
+    if img.mode not in ("L", "RGB", "CMYK"):   # そのまま縮めると粗くなる形式
+        img = _to_rgb(img, None)
+    img.thumbnail(size)
+    return _to_rgb(img, None)
+
+
+def clip_line(ax, ay, bx, by, box):
+    """線分のうち、長方形 box（左, 上, 右, 下）の中にある部分。なければ None。"""
+    t0, t1 = 0.0, 1.0
+    for p, q in ((ax - bx, ax - box[0]), (bx - ax, box[2] - ax), (ay - by, ay - box[1]), (by - ay, box[3] - ay)):
+        if abs(p) < 1e-9:
+            if q < 0:
+                return None
+        elif p < 0:
+            t0 = max(t0, q / p)
+        else:
+            t1 = min(t1, q / p)
+    if t0 >= t1:
+        return None
+    return ax + t0 * (bx - ax), ay + t0 * (by - ay), ax + t1 * (bx - ax), ay + t1 * (by - ay)
+
+
 # ---- ドラッグ＆ドロップ（Windowsの標準機能） ----
 
 class FileDrop:
@@ -808,22 +1044,28 @@ class App:
         self.out_dir = None       # None なら元画像の横の「分割」フォルダー
 
         options = load_options()
-        self.quality = options["jpeg_quality"]   # JPEGの保存品質。2つのタブで共通
+        self.quality = options["jpeg_quality"]   # JPEGの保存品質。どのタブでも共通
         self.quality_text = tk.StringVar(value=str(self.quality))
         self.quality_text.trace_add("write", self.on_quality)
+        self.place = tk.StringVar(value=options["place"])   # 保存方法（PLACES のどれか）。どのタブでも共通
+        self.place.trace_add("write", self.on_place)
+        self.place_boxes = []     # 各タブの、保存方法を選ぶ欄の表示を直す関数
+        self.out_buttons = []     # 「保存先…」のボタン。別のフォルダーに保存するときだけ使える
         self.book = ttk.Notebook(root, takefocus=False)
         self.book.pack(fill="both", expand=True)
         page = ttk.Frame(self.book)
         self.book.add(page, text="  カバー分割  ")
         self.join = JoinPane(self, options["join_name"], options["join_auto"])
         self.book.add(self.join.frame, text="  見開き結合  ")
+        self.skew = SkewPane(self, options["skew_min"], options["skew_trim"])
+        self.book.add(self.skew.frame, text="  傾き補正  ")
         self.book.bind("<<NotebookTabChanged>>", lambda e: self.current().cv.focus_set())
         self.book.bind("<FocusIn>", self.on_book_focus)
 
         bar = ttk.Frame(page, padding=8)
         bar.pack(fill="x")
         ttk.Button(bar, text="画像を開く", command=self.open_dialog).pack(side="left")
-        ttk.Button(bar, text="保存先…", command=self.choose_out).pack(side="left", padx=(6, 16))
+        self.add_out_button(bar, self.choose_out)
         for b, label in (("右綴じ", "右綴じ（縦書き）"), ("左綴じ", "左綴じ（横書き）")):
             ttk.Radiobutton(bar, text=label, value=b, variable=self.binding,
                             command=self.redraw).pack(side="left", padx=4)
@@ -855,7 +1097,7 @@ class App:
         self.cut_text.trace_add("write", self.on_cut)
 
         self.status = tk.StringVar(value="カバーの画像をウィンドウにドロップするか、「画像を開く」から選んでください（複数可）")
-        self.add_status(page, self)
+        self.add_status(page, self, "カバー分割")
 
         side = ttk.Frame(page, padding=(8, 0))
         side.pack(side="right", fill="y")
@@ -904,8 +1146,45 @@ class App:
         if files:
             self.set_files(files)
 
-    def add_status(self, parent, tab):
-        """タブの一番下に、状態の表示とJPEGの品質の欄を置く。"""
+    def add_out_button(self, bar, command):
+        button = ttk.Button(bar, text="保存先…", command=command, state="disabled" if self.in_place() else "normal")
+        button.pack(side="left", padx=(6, 16))
+        self.out_buttons.append(button)
+
+    def in_place(self):
+        """成果物を元のフォルダーに置く設定か。"""
+        return self.place.get() != "separate"
+
+    def stay(self):
+        """名前が重ならない限り、変換前の画像を移さない設定か。"""
+        return self.place.get() == "stay"
+
+    def on_place(self, *_):
+        for button in self.out_buttons:
+            button.config(state="disabled" if self.in_place() else "normal")
+        for show in self.place_boxes:
+            show()
+        for tab in (self, self.join, self.skew):
+            tab.update_status()
+
+    def place_note(self, tab_name, src, folder):
+        """保存先の説明。folder は、別のフォルダーに保存するときの保存先。"""
+        if self.in_place():
+            note = f"（名前が同じ元の画像は「{KEEP[tab_name]}」へ）" if self.stay() and tab_name != "傾き補正" else ""
+            return f"保存先：{home_dir(src)}{note}"
+        return f"保存先：{folder}"
+
+    def moved(self, paths):
+        """変換前の画像を移したことを、すべてのタブに伝える。paths は {元のパス: 移した先}。"""
+        for tab in (self, self.join, self.skew):
+            tab.follow(paths)
+
+    def follow(self, paths):
+        self.files = [paths.get(p, p) for p in self.files]
+        self.states = {paths.get(p, p): v for p, v in self.states.items()}
+
+    def add_status(self, parent, tab, tab_name):
+        """タブの一番下に、状態の表示、保存方法、JPEGの品質の欄を置く。"""
         row = ttk.Frame(parent, padding=(10, 4))
         row.pack(side="bottom", fill="x")
         ttk.Label(row, text="%").pack(side="right")
@@ -913,7 +1192,27 @@ class App:
         spin.pack(side="right", padx=4)
         spin.bind("<Return>", lambda e: tab.cv.focus_set())   # 保存はせず、画像側に戻るだけ
         spin.bind("<FocusOut>", lambda e: self.quality_text.set(str(self.quality)))
-        ttk.Label(row, text="JPEGの保存品質").pack(side="right", padx=(16, 0))
+        ttk.Label(row, text="JPEGの保存品質").pack(side="right", padx=(12, 0))
+        texts = {k: v.format(KEEP[tab_name]) for k, v in PLACES.items()}
+        if tab_name == "傾き補正":   # 直した画像は必ず元と同じ名前になるので、「同じ場所に残す」はできない
+            texts["stay"] = texts["move"]
+        box = ttk.Combobox(row, values=list(dict.fromkeys(texts.values())), state="readonly", width=36, takefocus=False)
+        box.pack(side="right", padx=(4, 0))
+        ttk.Label(row, text="保存方法").pack(side="right", padx=(12, 0))
+
+        def show():
+            box.set(texts[self.place.get()])
+            box.selection_clear()
+
+        def choose(_):
+            if box.get() != texts[self.place.get()]:
+                self.place.set(next(k for k, v in texts.items() if v == box.get()))
+            box.selection_clear()
+            tab.cv.focus_set()
+
+        box.bind("<<ComboboxSelected>>", choose)
+        self.place_boxes.append(show)
+        show()
         ttk.Label(row, textvariable=tab.status).pack(side="left")
 
     def on_quality(self, *_):
@@ -929,7 +1228,7 @@ class App:
 
     def current(self):
         """開いているタブ。"""
-        return self.join if self.book.index("current") == 1 else self
+        return (self, self.join, self.skew)[self.book.index("current")]
 
     def poll_drop(self):
         """ドロップされたファイルがあれば、開いているタブで開く。"""
@@ -963,7 +1262,7 @@ class App:
             return
         src = self.files[self.index]
         problem = check_names(chosen, src)
-        paths = {} if problem else output_paths(chosen, src, self.target_dir())
+        paths = {} if problem else output_paths(chosen, src, self.target_dir(), [src] if self.in_place() else ())
         for p in chosen:
             own = check_names({p: chosen[p]}, src)
             if own:
@@ -977,9 +1276,13 @@ class App:
     def store(self):
         store_settings({p: {"save": self.part_on[p].get(), "name": self.part_name[p].get()} for p in PARTS},
                        {"auto": self.auto.get(), "cut_mm": self.cut_mm, "join_name": self.join.name.get(),
-                        "join_auto": self.join.auto.get(), "jpeg_quality": self.quality})
+                        "join_auto": self.join.auto.get(), "jpeg_quality": self.quality,
+                        "skew_min": self.skew.limit, "skew_trim": self.skew.trim.get(),
+                        "place": self.place.get()})
 
     def close(self):
+        if not self.skew.close():
+            return
         self.store()
         self.root.after_cancel(self.poll_id)
         self.root.destroy()
@@ -1007,7 +1310,8 @@ class App:
             self.update_status()
 
     def target_dir(self):
-        return self.out_dir or self.files[self.index].parent / "分割"
+        src = self.files[self.index]
+        return home_dir(src) if self.in_place() else self.out_dir or src.parent / "分割"
 
     def show(self, index):
         self.remember()
@@ -1070,7 +1374,12 @@ class App:
         self.store()
         try:
             parts = split_image(self.img, self.xs, self.ys, self.binding.get(), chosen, self.cut())
-            paths = save_parts(parts, self.meta, output_paths(chosen, src, self.target_dir()), self.quality)
+            if self.in_place():
+                paths, moved = save_in_place(parts, self.meta, chosen, [src], KEEP["カバー分割"], self.quality,
+                                             self.stay())
+                self.moved(moved)
+            else:
+                paths = save_parts(parts, self.meta, output_paths(chosen, src, self.target_dir()), self.quality)
         except Exception as e:
             messagebox.showerror("カバー分割", f"保存できませんでした。\n{e}")
             return
@@ -1086,7 +1395,7 @@ class App:
         if self.img is None:
             return
         text = f"[{self.index + 1}/{len(self.files)}] {self.files[self.index].name}　{self.img.width}×{self.img.height}"
-        self.status.set(f"{text}　　{extra or '保存先：' + str(self.target_dir())}")
+        self.status.set(f"{text}　　{extra or self.place_note('カバー分割', self.files[self.index], self.target_dir())}")
 
     # -- 画像の操作 --
     def turn_image(self):
@@ -1352,7 +1661,7 @@ class JoinPane:
         bar = ttk.Frame(self.frame, padding=8)
         bar.pack(fill="x")
         ttk.Button(bar, text="ページを開く", command=self.open_dialog).pack(side="left")
-        ttk.Button(bar, text="保存先…", command=self.choose_out).pack(side="left", padx=(6, 16))
+        app.add_out_button(bar, self.choose_out)
         self.out_dir = None       # None なら元画像の横の「結合」フォルダー
         for b, label in (("右綴じ", "右綴じ（先のページが右）"), ("左綴じ", "左綴じ（先のページが左）")):
             ttk.Radiobutton(bar, text=label, value=b, variable=app.binding, command=app.redraw).pack(side="left", padx=4)
@@ -1375,7 +1684,7 @@ class JoinPane:
         ttk.Label(bar2, textvariable=self.note, foreground="#b35900").pack(side="left")
 
         self.status = tk.StringVar(value="ページの画像かフォルダーをウィンドウにドロップするか、「ページを開く」から2枚以上選んでください")
-        app.add_status(self.frame, self)
+        app.add_status(self.frame, self, "見開き結合")
 
         side = ttk.Frame(self.frame, padding=(8, 0))
         side.pack(side="right", fill="y")
@@ -1473,7 +1782,17 @@ class JoinPane:
             self.update_status()
 
     def target_dir(self):
-        return self.out_dir or self.files[self.index].parent / "結合"
+        src = self.files[self.index]
+        return home_dir(src) if self.app.in_place() else self.out_dir or src.parent / "結合"
+
+    def follow(self, paths):
+        """移された画像を追う。同じ場所に直した画像が置かれていれば、そちらを読み直す。"""
+        for old, new in paths.items():
+            page = self.cache.pop(old, None)
+            if not old.exists():
+                self.files = [new if p == old else p for p in self.files]
+                if page:
+                    self.cache[new] = page
 
     def load(self, path):
         if path not in self.cache:
@@ -1559,7 +1878,8 @@ class JoinPane:
             return
         src, template = self.files[self.index], self.template()
         text = "使えない名前です" if check_names(template, src) else \
-            "→ " + output_paths(template, src, self.target_dir())["見開き"].name
+            "→ " + output_paths(template, src, self.target_dir(),
+                                self.files[self.index:self.index + 2] if self.app.in_place() else ())["見開き"].name
         self.name_info.set(text if len(text) <= 34 else text[:14] + "…" + text[-19:])
 
     def save(self):
@@ -1578,12 +1898,17 @@ class JoinPane:
             if meta["compression"] in ("group3", "group4") and left.mode != "1":
                 meta["compression"] = "tiff_lzw"
             joined = join_pages(left, right, self.trim, self.tops, self.crop)
-            path = save_parts({"見開き": joined}, meta, output_paths(template, src, self.target_dir()),
-                              self.app.quality)[0]
+            if self.app.in_place():
+                paths, moved = save_in_place({"見開き": joined}, meta, template, self.files[self.index:self.index + 2],
+                                             KEEP["見開き結合"], self.app.quality, self.app.stay())
+                self.app.moved(moved)
+            else:
+                paths = save_parts({"見開き": joined}, meta, output_paths(template, src, self.target_dir()),
+                                   self.app.quality)
         except Exception as e:
             messagebox.showerror("見開き結合", f"保存できませんでした。\n{e}")
             return
-        done = f"保存しました：{path}"
+        done = f"保存しました：{paths[0]}"
         if not self.go(2):
             done += "（最後の見開きです）"
         self.update_status(done)
@@ -1601,7 +1926,7 @@ class JoinPane:
             text += f"　【注意】左右の解像度が違います（{dpi[0]}と{dpi[1]}dpi）"
         elif abs(left.height - right.height) > 0.02 * max(left.height, right.height):
             text += "　【注意】左右の高さが違うため、はみ出す部分は切り落とします"
-        self.status.set(f"{text}　　{extra or '保存先：' + str(self.target_dir())}")
+        self.status.set(f"{text}　　{extra or self.app.place_note('見開き結合', self.files[self.index], self.target_dir())}")
 
     # -- 位置合わせ --
     def clamp(self):
@@ -1887,6 +2212,701 @@ class JoinPane:
         else:
             self.cv.create_polygon(X - 6, Y, X - 14, Y - 5, X - 14, Y + 5,
                                    fill="#00e5ff" if self.edge is None else "#ff2d55")
+
+
+class SkewPane:
+    """傾き補正のタブ。ページの傾きを調べて一覧にし、選んだページだけを直して保存する。
+
+    調べる処理と保存は別のスレッドで行う。スレッドからはTkに触れず、結果を queue に積む。
+    """
+    CELL_W, THUMB_W, THUMB_H = 148, 128, 166
+    COLUMNS = 3
+    DETAIL = 2400   # 大きな表示に使う画像の、長い辺の画素数
+
+    def __init__(self, app, limit, trim):
+        self.app, self.root = app, app.root
+        self.pages = []           # ページごとの状態
+        self.shown = []           # 一覧に出しているページの番号
+        self.index = None         # 大きく表示しているページの番号
+        self.cache = {}           # 大きな表示用に縮めた画像
+        self.queue = deque()      # スレッドからの結果
+        self.job = None           # 動いている処理。中止するときは job["stop"] を立てる
+        self.limit = limit        # この角度以上を「傾きあり」とする
+        self.zoom = None          # 拡大表示の中心（画像に対する比率）。None なら全体
+        self.turned = (None, None)   # 傾きを直した大きな表示用の画像。線を動かす間は作り直さない
+        self.photo_key = None
+        self.grab = None          # ドラッグ中の線（左, 上, 右, 下の番号）
+        self.busy = False         # 数値欄をこちらから書き換えている間
+        self.out_dir = None       # 別のフォルダーに保存するときの保存先。None なら元画像の横の「傾き補正」
+
+        self.frame = ttk.Frame(app.book)
+        bar = ttk.Frame(self.frame, padding=8)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="ページを開く", command=self.open_dialog).pack(side="left")
+        app.add_out_button(bar, self.choose_out)
+        ttk.Button(bar, text="表示中を全部選ぶ", command=lambda: self.check_all(True)).pack(side="left")
+        ttk.Button(bar, text="全部外す", command=lambda: self.check_all(False)).pack(side="left", padx=6)
+        self.save_text = tk.StringVar(value="選んだページを直して保存 (Enter)")
+        self.save_button = ttk.Button(bar, textvariable=self.save_text, command=self.save)
+        self.save_button.pack(side="right")
+        self.stop_button = ttk.Button(bar, text="中止", command=self.stop, state="disabled")
+        self.stop_button.pack(side="right", padx=6)
+        self.progress = ttk.Progressbar(bar, length=150)
+        self.progress.pack(side="right", padx=6)
+
+        bar2 = ttk.Frame(self.frame, padding=(8, 0, 8, 8))
+        bar2.pack(fill="x")
+        self.kind = tk.StringVar(value="傾きあり")
+        self.kind_text = {}
+        for kind in ("傾きあり", UNKNOWN, "全ページ"):
+            self.kind_text[kind] = tk.StringVar(value=kind)
+            ttk.Radiobutton(bar2, textvariable=self.kind_text[kind], value=kind, variable=self.kind,
+                            command=self.on_kind).pack(side="left", padx=(0, 10))
+        for w in bar.winfo_children() + bar2.winfo_children():
+            w.configure(takefocus=False)
+        self.limit_text = tk.StringVar(value=f"{limit:g}")
+        spin = ttk.Spinbox(bar2, textvariable=self.limit_text, from_=0.1, to=5, increment=0.1, width=5)
+        spin.pack(side="left", padx=(10, 4))
+        spin.bind("<Return>", lambda e: self.cv.focus_set())
+        spin.bind("<FocusOut>", lambda e: self.limit_text.set(f"{self.limit:g}"))
+        ttk.Label(bar2, text="度以上を傾きありとする").pack(side="left")
+        self.limit_text.trace_add("write", self.on_limit)
+        self.trim = tk.BooleanVar(value=trim)
+        ttk.Label(bar2, text="四隅のすき間").pack(side="left", padx=(24, 4))
+        for value, label in ((True, "トリミング"), (False, "引き延ばし")):
+            ttk.Radiobutton(bar2, text=label, value=value, variable=self.trim, takefocus=False,
+                            command=self.on_trim).pack(side="left", padx=(4, 0))
+
+        self.status = tk.StringVar(value="ページの画像かフォルダーをウィンドウにドロップするか、「ページを開く」から選んでください")
+        app.add_status(self.frame, self, "傾き補正")
+
+        left = ttk.Frame(self.frame)
+        left.pack(side="left", fill="y")
+        scroll = ttk.Scrollbar(left, command=lambda *a: self.cv.yview(*a))
+        scroll.pack(side="right", fill="y")
+        self.scroll, self.top_row = scroll, 0
+        self.cv = tk.Canvas(left, bg="#2b2b2b", highlightthickness=0, takefocus=True, yscrollcommand=self.on_scroll,
+                            width=self.CELL_W * self.COLUMNS + 8, yscrollincrement=20)
+        self.cv.pack(side="left", fill="y", expand=True)
+        self.line = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        self.cell_h = self.THUMB_H + self.line * 2 + 22
+
+        right = ttk.Frame(self.frame, padding=(8, 0))
+        right.pack(side="left", fill="both", expand=True)
+        row = ttk.Frame(right, padding=(0, 0, 0, 6))
+        row.pack(fill="x")
+        self.after = tk.BooleanVar(value=True)
+        for value, label in ((False, "補正前"), (True, "補正後")):
+            ttk.Radiobutton(row, text=label, value=value, variable=self.after, takefocus=False,
+                            command=self.draw_view).pack(side="left", padx=(0, 8))
+        ttk.Label(row, text="傾き").pack(side="left", padx=(12, 0))
+        self.angle_text = tk.StringVar(value="0")
+        self.angle_spin = ttk.Spinbox(row, textvariable=self.angle_text, from_=-15, to=15, increment=0.05, width=7,
+                                      format="%.2f")
+        self.angle_spin.pack(side="left", padx=4)
+        self.angle_spin.bind("<Return>", lambda e: self.cv.focus_set())
+        self.angle_spin.bind("<FocusOut>", lambda e: self.show_angle())
+        self.angle_text.trace_add("write", self.on_angle)
+        ttk.Label(row, text="度（右への傾きが＋）").pack(side="left")
+        ttk.Button(row, text="検知した値に戻す", takefocus=False, command=self.reset).pack(side="left", padx=10)
+        row = ttk.Frame(right, padding=(0, 0, 0, 6))
+        row.pack(fill="x")
+        ttk.Label(row, text="切り落とす幅").pack(side="left")
+        self.crop_text = {}
+        for i, label in ((1, "上"), (3, "下"), (0, "左"), (2, "右")):
+            ttk.Label(row, text=label).pack(side="left", padx=(8, 0))
+            var = self.crop_text[i] = tk.StringVar(value="0")
+            spin = ttk.Spinbox(row, textvariable=var, from_=0, to=9999, width=5)
+            spin.pack(side="left", padx=(3, 0))
+            spin.bind("<Return>", lambda e: self.cv.focus_set())
+            spin.bind("<FocusOut>", lambda e: self.show_crop())
+            var.trace_add("write", lambda *_, i=i: self.on_crop(i))
+        ttk.Label(row, text="画素").pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="自動に戻す", takefocus=False, command=self.reset_crop).pack(side="left", padx=(10, 0))
+        ttk.Label(right, foreground="#666", text=(
+            "矢印：ページを移る　Space：選ぶ・外す　Tab：補正前と後の切り替え\n"
+            "Shift＋←→：0.05度ずつ　画像をクリック：拡大　水色の線をドラッグ：切り落とす位置")).pack(side="bottom", anchor="w", pady=(4, 0))
+        self.view = tk.Canvas(right, bg="#333", highlightthickness=0, width=200, height=200)
+        self.view.pack(fill="both", expand=True)
+
+        self.cv.bind("<Configure>", lambda e: self.draw_list())
+        self.cv.bind("<ButtonPress-1>", self.on_click)
+        self.cv.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-3 if e.delta > 0 else 3, "units"))
+        self.view.bind("<Configure>", lambda e: self.draw_view())
+        self.view.bind("<ButtonPress-1>", self.on_press)
+        self.view.bind("<B1-Motion>", self.on_drag)
+        self.view.bind("<ButtonRelease-1>", lambda e: setattr(self, "grab", None))
+        self.view.bind("<Motion>", self.on_hover)
+        for key, step in (("Left", -1), ("Right", 1), ("Up", -self.COLUMNS), ("Down", self.COLUMNS)):
+            self.cv.bind(f"<{key}>", lambda e, s=step: self.go(s))
+        self.cv.bind("<Shift-Left>", lambda e: self.turn(-0.05))
+        self.cv.bind("<Shift-Right>", lambda e: self.turn(0.05))
+        self.cv.bind("<space>", lambda e: self.toggle(self.index))
+        self.cv.bind("<Tab>", self.on_tab)
+        self.cv.bind("<Return>", lambda e: self.save())
+        self.poll_id = self.root.after(120, self.poll)
+
+    # -- ファイル --
+    def open_dialog(self):
+        names = filedialog.askopenfilenames(title="ページの画像を選ぶ（複数可）", filetypes=[
+            ("画像", " ".join("*" + e for e in sorted(EXTS))), ("すべて", "*.*")])
+        if names:
+            self.set_files(names)
+
+    def set_files(self, names):
+        if self.saving():
+            messagebox.showwarning("傾き補正", "保存が終わるか、「中止」を押してから、次のページを入れてください。")
+            return
+        files = sorted(dict.fromkeys(collect_images(names)), key=natural_key)
+        if not files:
+            messagebox.showwarning("傾き補正", "対応している画像がありません。\n対応形式：JPEG、PNG、TIFF、BMP、WebP")
+            return
+        self.stop()
+        self.pages = [{"path": p, "level": None, "found": 0.0, "angle": 0.0, "on": False, "touched": False,
+                       "saved": False, "photo": None, "size": None, "crop": None} for p in files]
+        self.index, self.cache, self.zoom = None, {}, None
+        self.kind.set("傾きあり")
+        self.cv.yview_moveto(0)
+        tasks = deque(enumerate(files))
+        self.start("調べています", len(files), [lambda job: self.scan(job, tasks)] * 3)
+        self.refresh()
+        self.show(None)
+        self.cv.focus_set()
+
+    def choose_out(self):
+        d = filedialog.askdirectory(title="保存先のフォルダー")
+        if d:
+            self.out_dir = Path(d)
+            self.update_status()
+
+    # -- 別スレッドの処理 --
+    def start(self, label, total, works, **extra):
+        job = self.job = {"stop": False, "label": label, "total": total, "done": 0, "left": len(works),
+                          "threads": [], **extra}
+
+        def run(work):
+            try:
+                work(job)
+            finally:
+                self.queue.append((job, "end", None))
+
+        self.progress.config(maximum=total, value=0)
+        self.stop_button.config(state="normal")
+        self.save_button.config(state="disabled")
+        for work in works:
+            t = threading.Thread(target=run, args=(work,), daemon=True)
+            job["threads"].append(t)
+            t.start()
+
+    def scan(self, job, tasks):
+        """ページを順に調べる（別スレッド）。"""
+        while not job["stop"]:
+            try:
+                i, path = tasks.popleft()
+            except IndexError:
+                return
+            try:
+                img = load_image(path)[0]
+                angle, level = find_skew(img)
+                size = img.size   # shrink は画像そのものを縮めることがある
+                self.queue.append((job, i, (angle, level, size, shrink(img, (self.THUMB_W, self.THUMB_H)))))
+            except Exception as e:
+                self.queue.append((job, i, e))
+
+    def write(self, job, tasks, quality):
+        """選んだページを順に直して保存する（別スレッド）。"""
+        for i, path, angle, crop, folder in tasks:   # folder が None なら、元のフォルダーに保存する
+            if job["stop"]:
+                return
+            try:
+                img, meta = load_image(path)
+                template = {"ページ": STEM}
+                fixed = {"ページ": straighten(img, angle, crop)}
+                if folder is None:
+                    paths, moved = save_in_place(fixed, meta, template, [path], KEEP["傾き補正"], quality)
+                else:
+                    paths, moved = save_parts(fixed, meta, output_paths(template, path, folder), quality), {}
+                self.queue.append((job, i, (paths[0].parent, moved)))
+            except Exception as e:
+                self.queue.append((job, i, e))
+
+    def poll(self):
+        """スレッドの結果を画面に反映する。"""
+        try:
+            changed = False
+            until = time.monotonic() + 0.05   # 操作が重くならないよう、少しずつ受け取る
+            while self.queue and time.monotonic() < until:
+                job, i, result = self.queue.popleft()
+                if job is not self.job:   # 中止した処理の残り
+                    continue
+                changed = True
+                if i == "end":
+                    job["left"] -= 1
+                    if not job["left"]:
+                        self.finish(job)
+                    continue
+                job["done"] += 1
+                self.progress.config(value=job["done"])
+                page = self.pages[i]
+                if "failed" in job:
+                    if isinstance(result, Exception):
+                        job["failed"].append(f"{page['path'].name}：{result}")
+                    else:
+                        page["on"], page["touched"], page["saved"] = False, True, True
+                        job["folder"], moved = result
+                        self.app.moved(moved)
+                elif isinstance(result, Exception):
+                    page["level"] = "開けない"
+                else:
+                    page["found"], page["level"], page["size"], thumb = result
+                    page["angle"], page["photo"] = page["found"], ImageTk.PhotoImage(thumb)
+                    self.choose(page)
+            if changed:
+                self.refresh()
+                if self.index is None and self.shown:
+                    self.show(self.shown[0])
+        finally:
+            self.poll_id = self.root.after(120, self.poll)
+
+    def finish(self, job):
+        self.job = None
+        self.progress.config(value=0)
+        self.stop_button.config(state="disabled")
+        self.save_button.config(state="normal")
+        if "failed" not in job:
+            self.update_status()
+            return
+        n = job["done"] - len(job["failed"])
+        self.update_status(f"{n}枚を保存しました：{job['folder']}" if n else "保存したページはありません")
+        if job["failed"]:
+            more = f"\nほか{len(job['failed']) - 8}枚" if len(job["failed"]) > 8 else ""
+            messagebox.showerror("傾き補正", "保存できなかったページがあります。\n" + "\n".join(job["failed"][:8]) + more)
+
+    def stop(self):
+        """動いている処理を止める。保存中なら、書きかけの1枚を終えてから止まる。"""
+        if self.job is None:
+            return
+        self.job["stop"] = True
+        if not self.saving():
+            self.finish(self.job)
+
+    def saving(self):
+        return self.job is not None and "failed" in self.job
+
+    def close(self):
+        """閉じる前に処理を止める。保存を続けるなら False を返す。"""
+        if self.saving() and not messagebox.askokcancel("傾き補正", "保存の途中です。中止して閉じますか？"):
+            return False
+        self.root.after_cancel(self.poll_id)
+        if self.job:
+            self.job["stop"] = True
+            for t in self.job["threads"]:   # 書きかけのファイルを残さない
+                t.join()
+        return True
+
+    # -- 一覧 --
+    def follow(self, paths):
+        for page in self.pages:
+            page["path"] = paths.get(page["path"], page["path"])
+        self.cache = {paths.get(p, p): v for p, v in self.cache.items()}
+
+    def tilted(self, page):
+        return page["level"] in (SURE, MAYBE) and abs(page["found"]) >= self.limit
+
+    def choose(self, page):
+        """確かなページだけを、最初から選んでおく。手で選び直したページは変えない。"""
+        if not page["touched"]:
+            page["on"] = page["level"] == SURE and self.tilted(page)
+
+    def refresh(self):
+        """一覧に出すページを決め直して描く。"""
+        lists = {
+            "傾きあり": [i for i, p in enumerate(self.pages) if self.tilted(p) or p["on"] or p["saved"]],
+            UNKNOWN: [i for i, p in enumerate(self.pages) if p["level"] in (UNKNOWN, "開けない")],
+            "全ページ": list(range(len(self.pages))),
+        }
+        for kind, rows in lists.items():
+            self.kind_text[kind].set(f"{kind}（{len(rows)}）" if self.pages else kind)
+        self.shown = lists[self.kind.get()]
+        n = sum(p["on"] for p in self.pages)
+        self.save_text.set(f"選んだ{n}枚を直して保存 (Enter)" if self.pages else "選んだページを直して保存 (Enter)")
+        self.draw_list()
+        if self.job:
+            self.status.set(f"{self.job['label']}… {self.job['done']}/{self.job['total']}枚")
+
+    def update_status(self, extra=""):
+        if not self.pages or self.job:
+            return
+        left = sum(p["level"] is None for p in self.pages)
+        text = f"{len(self.pages)}枚のうち、傾きあり {sum(map(self.tilted, self.pages))}枚"
+        text += f"、まだ調べていないページ {left}枚" if left else ""
+        src = self.pages[self.index or 0]["path"]
+        self.status.set(f"{text}　　{extra or self.app.place_note('傾き補正', src, self.out_dir or src.parent / '傾き補正')}")
+
+    def on_kind(self):
+        self.cv.yview_moveto(0)
+        self.refresh()
+        if self.index not in self.shown:
+            self.show(self.shown[0] if self.shown else None)
+        self.cv.focus_set()
+
+    def on_trim(self):
+        self.show_crop()
+        self.draw_view()
+        self.cv.focus_set()
+
+    def on_limit(self, *_):
+        try:
+            value = float(self.limit_text.get())
+        except ValueError:
+            return
+        if 0.1 <= value <= 5:
+            self.limit = value
+            for page in self.pages:
+                self.choose(page)
+            self.refresh()
+            self.update_status()
+
+    def check_all(self, on):
+        """「全部選ぶ」は表示中のページだけ、「全部外す」は全ページが対象。"""
+        for i in (self.shown if on else range(len(self.pages))):
+            page = self.pages[i]
+            page["on"] = on and self.changed(page) and page["level"] != "開けない"
+            page["touched"] = True
+        self.refresh()
+
+    def toggle(self, i):
+        if i is None:
+            return
+        page = self.pages[i]
+        if page["level"] in (None, "開けない"):
+            return
+        if not page["on"] and not self.changed(page):
+            self.update_status("傾きが0度のページです。角度か、切り落とす幅を変えると選べます")
+            return
+        page["on"], page["touched"] = not page["on"], True
+        self.refresh()
+
+    def cell(self, k):
+        """一覧の k 番目の左上の位置。"""
+        return 4 + k % self.COLUMNS * self.CELL_W, 4 + k // self.COLUMNS * self.cell_h
+
+    def on_scroll(self, first, last):
+        self.scroll.set(first, last)
+        if int(self.cv.canvasy(0)) // self.cell_h != self.top_row:
+            self.draw_list()
+
+    def draw_list(self):
+        """一覧を描く。枚数が多くても重くならないよう、見えている行だけを描く。"""
+        cv, m = self.cv, (self.CELL_W - self.THUMB_W) // 2
+        cv.delete("all")
+        rows = -(-len(self.shown) // self.COLUMNS)
+        height = max(rows * self.cell_h + 8, cv.winfo_height())
+        self.top_row = int(min(cv.canvasy(0), height - cv.winfo_height())) // self.cell_h
+        cv.config(scrollregion=(0, 0, self.CELL_W * self.COLUMNS + 8, height))
+        start = self.top_row * self.COLUMNS
+        end = start + (cv.winfo_height() // self.cell_h + 2) * self.COLUMNS
+        for k, i in list(enumerate(self.shown))[start:end]:
+            page = self.pages[i]
+            x, y = self.cell(k)
+            if i == self.index:
+                cv.create_rectangle(x + 1, y + 1, x + self.CELL_W - 2, y + self.cell_h - 3, fill="#46505a", outline="#00e5ff")
+            cx, top = x + self.CELL_W // 2, y + m - 2
+            if page["photo"]:
+                cv.create_image(cx, top + self.THUMB_H // 2, image=page["photo"])
+            else:
+                cv.create_rectangle(x + m, top, x + m + self.THUMB_W, top + self.THUMB_H, outline="#666")
+            if page["level"] not in (None, "開けない"):   # チェックの印
+                bx, by = x + m + 2, top + 2
+                cv.create_rectangle(bx, by, bx + 22, by + 22, fill="#1971c2" if page["on"] else "white", outline="#555")
+                if page["on"]:
+                    cv.create_line(bx + 5, by + 11, bx + 9, by + 16, bx + 17, by + 6, fill="white", width=3)
+            text, color = self.describe(page)
+            name = page["path"].name
+            cv.create_text(cx, top + self.THUMB_H + 4, anchor="n", fill="#ddd",
+                           text=name if len(name) <= 18 else name[:7] + "…" + name[-10:])
+            cv.create_text(cx, top + self.THUMB_H + 6 + self.line, anchor="n", fill=color, text=text)
+        if self.pages and not self.shown and not self.job:
+            cv.create_text(self.CELL_W * self.COLUMNS // 2, 60, fill="#aaa", text="該当するページはありません")
+
+    def describe(self, page):
+        """一覧の2行目の文字と色。"""
+        if page["level"] is None:
+            return "未確認", "#888"
+        if page["level"] == "開けない":
+            return "開けません", "#ff8787"
+        text = f"{'右' if page['angle'] > 0 else '左'}に{abs(page['angle']):.2f}°" if page["angle"] else "0°"
+        if page["saved"]:
+            return text + " 保存済み", "#8ce99a"
+        if page["angle"] != page["found"]:
+            return text + "（手動）", "#74c0fc"
+        if page["level"] == UNKNOWN:
+            return UNKNOWN, "#aaa"
+        return (text, "#ddd") if page["level"] == SURE else (text + " ?", "#ffa94d")
+
+    def on_click(self, e):
+        """縮小画像の印を押すと選択を切り替え、ほかの所を押すと大きく表示する。"""
+        self.cv.focus_set()
+        x, y = e.x - 4, int(self.cv.canvasy(e.y)) - 4
+        col, row = x // self.CELL_W, y // self.cell_h
+        k = row * self.COLUMNS + col
+        if not (0 <= col < self.COLUMNS and 0 <= row and k < len(self.shown)):
+            return
+        i = self.shown[k]
+        self.show(i)
+        if x % self.CELL_W < 38 and y % self.cell_h < 36:
+            self.toggle(i)
+
+    def go(self, step):
+        if not self.shown:
+            return
+        k = self.shown.index(self.index) + step if self.index in self.shown else 0
+        if 0 <= k < len(self.shown):
+            self.show(self.shown[k])
+            y0, y1 = self.cell(k)[1], self.cell(k)[1] + self.cell_h   # 見える所までスクロールする
+            top, height = self.cv.canvasy(0), self.cv.winfo_height()
+            total = float(self.cv.cget("scrollregion").split()[3])
+            if y0 < top:
+                self.cv.yview_moveto((y0 - 4) / total)
+            elif y1 > top + height:
+                self.cv.yview_moveto((y1 - height + 20) / total)
+
+    # -- 大きな表示 --
+    def show(self, i):
+        self.index, self.zoom, self.grab = i, None, None
+        self.show_angle()
+        self.show_crop()
+        self.draw_list()
+        self.draw_view()
+        self.update_status()
+
+    def detail(self):
+        """表示中のページを、大きな表示用に縮めて返す。開けなければ None。"""
+        path = self.pages[self.index]["path"]
+        if path not in self.cache:
+            while len(self.cache) >= 8:
+                self.cache.pop(next(iter(self.cache)))
+            try:
+                self.cache[path] = shrink(load_image(path)[0], (self.DETAIL, self.DETAIL))
+            except Exception:
+                self.cache[path] = None
+        return self.cache[path]
+
+    def draw_view(self):
+        self.view.delete("all")
+        w, h = self.view.winfo_width(), self.view.winfo_height()
+        if self.index is None or w < 50 or h < 50:
+            return
+        page, img = self.pages[self.index], self.detail()
+        if img is None:
+            self.view.create_text(w // 2, h // 2, text="開けません", fill="#aaa")
+            return
+        angle = page["angle"] if self.after.get() else 0
+        key = (page["path"], angle)
+        if self.turned[0] != key:
+            self.turned = (key, straighten(img, angle, (0, 0, 0, 0)))
+        img = self.turned[1]
+        k = min((w - 24) / img.width, (h - 24) / img.height)
+        x = y = 0
+        pw, ph = img.size
+        if self.zoom:   # クリックした所の周りを拡大する
+            k = max(1.0, k * 2.5)
+            pw, ph = min(img.width, int((w - 24) / k)), min(img.height, int((h - 24) / k))
+            x = round(max(0, min(self.zoom[0] * img.width - pw / 2, img.width - pw)))
+            y = round(max(0, min(self.zoom[1] * img.height - ph / 2, img.height - ph)))
+        vw, vh = max(1, round(pw * k)), max(1, round(ph * k))
+        key = (key, w, h, self.zoom)
+        if self.photo_key != key:
+            self.photo = ImageTk.PhotoImage(img.crop((x, y, x + pw, y + ph)).resize((vw, vh), Image.Resampling.BICUBIC))
+            self.photo_key = key
+        x0, y0 = (w - vw) // 2, (h - vh) // 2
+        x1, y1 = x0 + vw, y0 + vh
+        self.view.create_image(x0, y0, image=self.photo, anchor="nw")
+        for gx in range(x0 + 40, x1, 60):   # 傾きを見比べるための、水平と垂直の線
+            self.view.create_line(gx, y0, gx, y1, fill="#00a8c0", stipple="gray50")
+        for gy in range(y0 + 40, y1, 60):
+            self.view.create_line(x0, gy, x1, gy, fill="#00a8c0", stipple="gray50")
+        # 元画像の画素の位置から、画面の位置を求めるための値
+        self.scale, self.origin = k * img.width / page["size"][0] if page["size"] else k, (x0 - x * k, y0 - y * k)
+        if self.after.get() and page["size"]:
+            self.draw_crop(page, (x0, y0, x1, y1))
+
+    def draw_crop(self, page, area):
+        """切り落とす部分を暗くし、境目に線を引く。画素のない部分との境目は橙色で示す。"""
+        cv, k, (ox, oy) = self.view, self.scale, self.origin
+        x0, y0, x1, y1 = area
+        left, top, right, bottom = self.edges(page)
+        L, R = (max(x0, min(v, x1)) for v in (left, right))
+        T, B = (max(y0, min(v, y1)) for v in (top, bottom))
+        for box in ((x0, y0, x1, T), (x0, B, x1, y1), (x0, T, L, B), (R, T, x1, B)):
+            if box[2] > box[0] and box[3] > box[1]:
+                cv.create_rectangle(*box, fill="black", stipple="gray50", outline="")
+        if page["angle"]:   # 元画像の四辺が、直した後にどこへ来るか
+            (w, h), g = page["size"], np.radians(page["angle"])
+            pts = [((px * np.cos(g) + py * np.sin(g) + w / 2) * k + ox, (-px * np.sin(g) + py * np.cos(g) + h / 2) * k + oy)
+                   for px, py in ((-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2))]
+            for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                line = clip_line(ax, ay, bx, by, area)
+                if line:
+                    cv.create_line(*line, fill="#ff922b", width=2)
+        for i, v in enumerate((left, top, right, bottom)):
+            lo, hi = (x0, x1) if i % 2 == 0 else (y0, y1)
+            if lo - 1 <= v <= hi + 1:
+                color = "#ff2d55" if i == self.grab else "#00e5ff"
+                cv.create_line(*((v, y0 - 8, v, y1 + 8) if i % 2 == 0 else (x0 - 8, v, x1 + 8, v)), fill=color, width=2)
+
+    # -- 切り落とす範囲 --
+    def crop(self, page):
+        """切り落とす幅（左, 上, 右, 下）。手で変えていなければ、「四隅のすき間」の選び方に従う。"""
+        if page["crop"]:
+            return tuple(page["crop"])
+        return auto_crop(*page["size"], page["angle"]) if self.trim.get() else (0, 0, 0, 0)
+
+    def changed(self, page):
+        """直す内容があるページか。"""
+        return page["angle"] != 0 or bool(page["crop"] and any(page["crop"]))
+
+    def edges(self, page):
+        """切り落とす境目の、画面での位置（左, 上, 右, 下）。"""
+        (w, h), (left, top, right, bottom) = page["size"], self.crop(page)
+        k, (ox, oy) = self.scale, self.origin
+        return ox + left * k, oy + top * k, ox + (w - right) * k, oy + (h - bottom) * k
+
+    def hit(self, e):
+        """マウスの近くにある線の番号。"""
+        if self.index is None or not self.after.get():
+            return None
+        page = self.pages[self.index]
+        if page["level"] in (None, "開けない"):
+            return None
+        near = [(abs((e.x if i % 2 == 0 else e.y) - v), i) for i, v in enumerate(self.edges(page))]
+        return min(near)[1] if min(near)[0] <= 7 else None
+
+    def on_hover(self, e):
+        i = self.hit(e)
+        self.view.config(cursor="" if i is None else "sb_v_double_arrow" if i % 2 else "sb_h_double_arrow")
+
+    def on_press(self, e):
+        self.cv.focus_set()
+        self.grab = self.hit(e)
+        if self.grab is None:
+            self.on_zoom(e)
+        else:
+            self.draw_view()
+
+    def on_drag(self, e):
+        if self.grab is None:
+            return
+        i, page = self.grab, self.pages[self.index]
+        pos = ((e.x - self.origin[0]) if i % 2 == 0 else (e.y - self.origin[1])) / self.scale
+        self.set_crop(i, round(pos if i < 2 else page["size"][i % 2] - pos))
+        self.show_crop()
+
+    def set_crop(self, i, value):
+        """i 番目の辺（左, 上, 右, 下）を切る幅を変える。反対側の線は越えない。"""
+        page = self.pages[self.index]
+        crop = list(self.crop(page))
+        crop[i] = max(0, min(value, page["size"][i % 2] - crop[(i + 2) % 4] - 20))
+        if crop == list(self.crop(page)):
+            return
+        page["crop"] = crop
+        page.update(on=self.changed(page), touched=True, saved=False)
+        self.refresh()
+        self.draw_view()
+
+    def on_crop(self, i):
+        if self.busy or self.index is None or self.pages[self.index]["level"] in (None, "開けない"):
+            return
+        text = self.crop_text[i].get()
+        if text.isascii() and text.isdigit():
+            self.set_crop(i, int(text))
+
+    def show_crop(self):
+        page = None if self.index is None else self.pages[self.index]
+        self.busy = True
+        for i, v in enumerate(self.crop(page) if page and page["size"] else (0, 0, 0, 0)):
+            self.crop_text[i].set(str(v))
+        self.busy = False
+
+    def reset_crop(self):
+        if self.index is None or not self.pages[self.index]["crop"]:
+            return
+        page = self.pages[self.index]
+        page["crop"], page["saved"] = None, False
+        page["on"] = page["on"] and self.changed(page)
+        self.show_crop()
+        self.refresh()
+        self.draw_view()
+
+    def on_zoom(self, e):
+        if self.index is None or self.detail() is None:
+            return
+        w, h = (v * self.scale for v in self.pages[self.index]["size"] or self.detail().size)
+        x, y = (e.x - self.origin[0]) / w, (e.y - self.origin[1]) / h
+        self.zoom = None if self.zoom else (max(0, min(x, 1)), max(0, min(y, 1)))
+        self.draw_view()
+
+    def on_tab(self, _):
+        self.after.set(not self.after.get())
+        self.draw_view()
+        return "break"
+
+    # -- 角度 --
+    def show_angle(self):
+        self.busy = True
+        self.angle_text.set("0.00" if self.index is None else f"{self.pages[self.index]['angle']:.2f}")
+        self.busy = False
+
+    def on_angle(self, *_):
+        if self.busy or self.index is None:
+            return
+        try:
+            value = float(self.angle_text.get())
+        except ValueError:
+            return
+        if -15 <= value <= 15:
+            self.set_angle(value)
+
+    def turn(self, step):
+        if self.index is not None:
+            self.set_angle(max(-15, min(self.pages[self.index]["angle"] + step, 15)))
+            self.show_angle()
+
+    def reset(self):
+        if self.index is not None:
+            page = self.pages[self.index]
+            page["angle"], page["touched"], page["saved"] = page["found"], False, False
+            self.choose(page)
+            self.show_angle()
+            self.show_crop()
+            self.refresh()
+            self.draw_view()
+
+    def set_angle(self, value):
+        """手で角度を決める。0度でなければ、直すページとして選ぶ。"""
+        page, value = self.pages[self.index], round(value, 2) + 0.0
+        if page["level"] in (None, "開けない") or value == page["angle"]:
+            return
+        page["angle"] = value
+        page.update(on=self.changed(page), touched=True, saved=False)
+        self.show_crop()
+        self.refresh()
+        self.draw_view()
+
+    # -- 保存 --
+    def save(self):
+        if self.job or not self.pages:
+            return
+        in_place = self.app.in_place()
+        chosen = [(i, p["path"], p["angle"], self.crop(p), None if in_place else self.out_dir or p["path"].parent / "傾き補正")
+                  for i, p in enumerate(self.pages) if p["on"]]
+        if not chosen:
+            messagebox.showinfo("傾き補正", "直すページが選ばれていません。\n一覧の左上の印を押して選んでください。")
+            return
+        self.app.store()
+        quality = self.app.quality
+        self.start("保存しています", len(chosen), [lambda job: self.write(job, chosen, quality)], failed=[], folder="")
+        self.refresh()
 
 
 def main():
