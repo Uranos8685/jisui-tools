@@ -1,4 +1,4 @@
-"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きの2ページを結合し、ページの傾きとしわの影を直す。"""
+"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きを左右に分け、別々の2ページを結合し、ページの傾き、しわの影、のどのぼけを直す。"""
 import ctypes
 import io
 import json
@@ -32,14 +32,17 @@ DEFAULT_PARTS = {p: {"save": p != "背", "name": f"{STEM}_{p}"} for p in PARTS}
 BOOK_MM = 180   # 解像度が分からないときに仮定するカバーの高さ
 DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "join_auto": True,   # {前}{後} は元の2ページの名前
                    "jpeg_quality": 100, "skew_min": 0.3,
+                   "split_names": [f"{STEM}_1", f"{STEM}_2"], "split_cut_mm": 0.0, "split_paper": True,   # 見開き分割。先と後のページの名前
                    "skew_trim": True,   # 傾きを直してできるすき間を、切り落とすか（False なら端を引き延ばして埋める）
                    "shade_min": 6, "shade_depth": 20,   # しわの影。一覧に出す濃さと、消す濃さの上限（256段階のうち）
+                   "blur_min": 20, "blur_power": 130,   # のどの近くのぼけ。一覧に出す鈍り方と、輪郭を強調する強さ（%）
                    "place": "move"}   # 保存方法。PLACES のどれか。読み込むと、タブごとの辞書になる
 # 保存方法を選ぶ欄の文字。{} は、変換前の画像を移すフォルダー（KEEP）の名前
 PLACES = {"move": "元の画像と入れ替え（元は「{}」へ）", "stay": "元の画像と同じ場所に保存（元も残す）",
           "separate": "別のフォルダーに保存（元も残す）"}
-KEEP = {"カバー分割": "分割前", "見開き結合": "結合前", "傾き補正": "傾き補正前", "しわ補正": "しわ補正前"}
-SAME_NAME = ("傾き補正", "しわ補正")   # 直した画像が必ず元と同じ名前になるタブ。元の画像を同じ場所には残せない
+KEEP = {"カバー分割": "分割前", "見開き分割": "見開き分割前", "見開き結合": "結合前", "傾き補正": "傾き補正前", "しわ補正": "しわ補正前",
+        "ぼけ補正": "ぼけ補正前"}
+SAME_NAME = ("傾き補正", "しわ補正", "ぼけ補正")   # 直した画像が必ず元と同じ名前になるタブ。元の画像を同じ場所には残せない
 SETTINGS = Path(__file__).with_name("jisui_tools_settings.json")
 # 縦線6本と横線2本の初期位置（画像の幅と高さに対する比率）
 DEFAULT_X = [0.0, 0.205, 0.482, 0.518, 0.795, 1.0]
@@ -239,7 +242,7 @@ def load_options():
     options = dict(DEFAULT_OPTIONS, place=dict.fromkeys(KEEP, DEFAULT_OPTIONS["place"]))
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        for key in ("auto", "join_auto", "skew_trim"):
+        for key in ("auto", "join_auto", "skew_trim", "split_paper"):
             if isinstance(saved.get(key), bool):
                 options[key] = saved[key]
         places = saved.get("place")
@@ -255,10 +258,16 @@ def load_options():
         cut = saved.get("cut_mm")
         if isinstance(cut, (int, float)) and not isinstance(cut, bool) and 0 <= cut <= 20:
             options["cut_mm"] = float(cut)
+        cut = saved.get("split_cut_mm")
+        if isinstance(cut, (int, float)) and not isinstance(cut, bool) and 0 <= cut <= 20:
+            options["split_cut_mm"] = float(cut)
+        names = saved.get("split_names")
+        if isinstance(names, list) and len(names) == 2 and all(isinstance(v, str) for v in names):
+            options["split_names"] = names
         skew = saved.get("skew_min")
         if isinstance(skew, (int, float)) and not isinstance(skew, bool) and 0.1 <= skew <= 5:
             options["skew_min"] = float(skew)
-        for key, low, high in (("shade_min", 1, 60), ("shade_depth", 5, 60)):
+        for key, low, high in (("shade_min", 1, 60), ("shade_depth", 5, 60), ("blur_min", 5, 90), ("blur_power", 10, 300)):
             if type(saved.get(key)) is int and low <= saved[key] <= high:
                 options[key] = saved[key]
         quality = saved.get("jpeg_quality")
@@ -811,10 +820,489 @@ def find_folds(img, box, prior=None):
             "sure": [bool(whole and g >= 0.3) for g in gaps], "skew": deg, "weak": not whole}
 
 
+SURE, MAYBE, UNKNOWN = "確か", "候補", "判定できない"
+
+
+# ---- 見開きの分割（画面とは独立） ----
+
+def _long_mark(hit):
+    """各列の印 hit（段, 横）が上下に続く割合。紙の上下の端まで届いていない列は 0。
+
+    コマ枠や文字の行は上下の余白で途切れるので、端まで届くことで、のどと見分ける。
+    """
+    n = max(1, len(hit) // 10)
+    share = hit.mean(axis=0)
+    ends = np.minimum(hit[:n].mean(axis=0), hit[-n:].mean(axis=0))
+    return np.where(ends >= 0.6, share, 0)
+
+
+def find_gutter(img):
+    """見開きの、左右のページの境目を探す。戻り値は (左からの画素数, 判定)。縦長の画像は UNKNOWN。
+
+    のどの影、上下に通る細い筋や段差、中央の余白の順に手がかりを探す。どれもなければ中央を候補とする。
+    """
+    w, h = img.size
+    if w <= h:
+        return w // 2, UNKNOWN
+    if img.mode.startswith("I"):
+        img = Image.fromarray((np.asarray(img) >> 8).astype(np.uint8))
+    elif img.mode in ("P", "PA", "RGBA", "LA"):
+        img = _to_rgb(img, None)
+    k = min(1.0, 1000 / h)
+    grey = img.convert("L").resize((max(1, round(w * k)), max(1, round(h * k))), Image.Resampling.BOX)
+    a = np.asarray(grey, np.float32)
+    n, mm = a.shape[1], a.shape[0] / BOOK_MM
+    rows = np.linspace(0, len(a), 81).astype(int)
+    if len(a) < 200:
+        return w // 2, MAYBE
+    bands = np.stack([a[p:q].mean(axis=0) for p, q in zip(rows, rows[1:])])
+    cum = np.concatenate([np.zeros((len(bands), 1)), np.cumsum(bands, axis=1, dtype=np.float64)], axis=1)
+    x = np.arange(round(n * 0.4), round(n * 0.6))   # のどは中央の近くにある
+
+    def mean(lo, hi):
+        """各列から lo〜hi mm の範囲の明るさ。"""
+        i, j = x + round(lo * mm), x + round(hi * mm)
+        return (cum[:, j + (i == j)] - cum[:, i]) / (j - i + (i == j))
+
+    mid = mean(-0.5, 0.7)
+    near, far = (mean(-2.2, -0.8), mean(0.8, 2.2)), (mean(-9, -5), mean(5, 9))
+    slope = [f - m for f, m in zip(far, near)]   # 影なら、のどへ近づくほど暗い
+    shade = (np.minimum(*far) - mid > 6) & (np.maximum(*slope) > 3) & (np.minimum(*slope) > -3)
+    left, right = mean(-1.4, -0.4), mean(0.5, 1.5)
+    line = (np.abs(mid - left) > 5) & (np.abs(mid - right) > 5) & ((mid > left) == (mid > right))
+    edge = right - left
+    step = (np.abs(edge) > 8) & (np.sign(edge) == np.sign(edge.mean(axis=0)))
+    away = np.abs(x - n / 2) / (n * 0.1)   # 中央から、探す範囲の端までを 0〜1 とする
+    best, place = 0.0, None
+    for hit, depth, need, handicap in ((shade, np.minimum(*far) - mid, 0.6, 0), (line, np.abs(mid - (left + right) / 2), 0.75, 0),
+                                       (step, np.abs(edge), 0.75, 0.2)):   # 筋の両脇は段差にも見えるので、筋を優先する
+        score, depth = _long_mark(hit), depth.mean(axis=0)
+        if score.max() < need:
+            continue
+        # 紙のしわより、はっきりしていて中央に近いものを選ぶ
+        value = np.where(score >= need, score + 0.5 * np.clip(depth / 40, 0, 1) - 0.4 * away - handicap, -9)
+        i = int(np.where(value >= value.max() - 0.1, depth, -999).argmax())
+        if value[i] > best:
+            around = np.abs(x - x[i]) <= 1.2 * mm   # 同じくらい目立つ列が並ぶときは、その真ん中
+            around &= depth >= depth[i] - 0.15 * abs(depth[i])
+            best, place = float(value[i]), x[around].mean()
+    if place is not None:
+        return _to_width(place, n, w), SURE if best >= 0.7 else MAYBE
+
+    # 影のない見開き。両側の文字や絵にはさまれた余白を探す
+    r = max(2, round(1.5 * mm))
+    wide = np.pad(a, ((0, 0), (r + 1, r)), "edge").cumsum(axis=1, dtype=np.float64)
+    ink = np.abs(a - (wide[:, 2 * r + 1:] - wide[:, :-2 * r - 1]) / (2 * r + 1)) > 20
+    blank = ink.mean(axis=0) < 0.003
+    c = n // 2
+    if blank[c]:
+        used = np.nonzero(~blank)[0]
+        lo, hi = used[used < c], used[used > c]
+        lo, hi = (lo.max() if len(lo) else 0), (hi.min() if len(hi) else n)
+        # 片側の文字が少ないと、余白の真ん中は当てにならない。中央で文字や絵を切らないなら、中央で分ける
+        if min(c - lo, hi - c) >= 1.5 * mm:
+            return w // 2, SURE
+        if hi - lo >= 4 * mm:
+            return _to_width((lo + hi) / 2 - 0.5, n, w), MAYBE
+    return w // 2, MAYBE
+
+
+def _to_width(x, n, w):
+    """幅 n に縮めた画像の列 x を、幅 w の画像での境目の位置に直す。"""
+    return max(1, min(round((float(x) + 0.5) * w / n), w - 1))
+
+
+LINE_PX = 8.0     # 紙の端を探すときの、1mmの画素数
+LINE_SLOPES = np.tan(np.radians(np.arange(-15, 16) / 5))   # 調べる傾き。左右3度まで
+
+
+def _find_lines(a, low, high, ends, every=1):
+    """a の中を端から端まで通る、縦に近い直線を探す。low〜high は、中央の行での横位置の範囲。
+
+    ends は、上下の端の近くで境目が見えているべき割合。コマ枠のように途中で切れる線を除く。
+    画像の外へはみ出した部分は、見えていなくてもよいことにする。戻り値は、よい順の [(点数, 横位置, 傾き)]。
+    """
+    h, n = a.shape
+    x = np.arange(max(0, round(low)), min(n, round(high)), every)
+    if h < 120 or len(x) < 3:
+        return []
+    m, pad = 60, 90
+    rows = np.linspace(0, h, m + 1).astype(int)
+    bands = np.pad(np.stack([a[p:q].mean(axis=0) for p, q in zip(rows, rows[1:])]), ((0, 0), (pad, pad)), "edge")
+    cum = np.concatenate([np.zeros((m, 1)), np.cumsum(bands, axis=1, dtype=np.float64)], axis=1)
+
+    def usual(size, gap):
+        """絵柄の細かさ。細かい所では、目立つものだけを境目とみなす。"""
+        mean = (cum[:, size:] - cum[:, :-size]) / size
+        return 1.5 * np.median(np.abs(mean[:, gap:] - mean[:, :-gap]), axis=1)[:, None]
+
+    step_min, thin_min = np.maximum(4, usual(8, 12)), np.maximum(3.5, usual(2, 3))
+    y, line = (rows[:-1] + rows[1:]) / 2 - h / 2, np.arange(m)[:, None]
+    value = np.zeros((len(LINE_SLOPES), len(x)))
+    for k, slope in enumerate(LINE_SLOPES):
+        at = x + np.round(y * slope).astype(int)[:, None]
+        seen = (at >= 3) & (at < n - 3)
+        i = np.clip(at + pad, 12, n + 2 * pad - 13)
+
+        def mean(p, q):
+            return (cum[line, i + q] - cum[line, i + p]) / (q - p)
+
+        step = mean(2, 10) - mean(-9, -1)
+        step = step * np.sign((step * seen).sum(axis=0))   # 紙と背景の明るさの差
+        thin = np.minimum(mean(-5, -2), mean(3, 6)) - np.minimum(mean(-1, 1), mean(0, 2))   # 紙の縁にできる細い影
+        hit = (step > step_min) | (thin > thin_min)
+        count = seen.sum(axis=0).clip(1)
+        share = (hit & seen).sum(axis=0) / count
+        edge = hit | ~seen
+        ok = (share >= 0.65) & (seen.mean(axis=0) > 0.4) \
+            & (np.minimum(edge[:6].mean(axis=0), edge[-6:].mean(axis=0)) >= ends)
+        power = (np.clip(np.maximum(step, 2 * thin), 0, 60) * seen).sum(axis=0) / count
+        value[k] = np.where(ok, share + power / 80 - abs(slope), 0)
+    found, near = [], 5 // every
+    while len(found) < 10:
+        k, j = np.unravel_index(value.argmax(), value.shape)
+        if value[k, j] < 0.65:
+            break
+        found.append((float(value[k, j]), float(x[j]), float(LINE_SLOPES[k])))
+        value[:, max(0, j - near):j + near + 1] = 0
+    return found
+
+
+def _along(a, line, low, high):
+    """線に沿った240行について、線からの距離 low〜high の明るさを取り出す。画像の外は nan。
+
+    戻り値は (距離, 明るさ（行, 距離）, 中央から測った行の位置)。
+    """
+    x, slope = line
+    h, n = a.shape
+    y, away = np.linspace(0, h - 1, 240).astype(int), np.arange(round(low), round(high) + 1)
+    at = np.round(x + slope * (y - h / 2))[:, None].astype(int) + away
+    return away, np.where((at >= 0) & (at < n), a[y[:, None], np.clip(at, 0, n - 1)], np.nan), y - h / 2
+
+
+def _middle(rows):
+    """行ごとの明るさの中央値。文字や汚れの影響を除く。画像の外を含む列は nan。"""
+    out = np.median(rows, axis=0)
+    some = np.isnan(out) & (np.isfinite(rows).sum(axis=0) >= len(rows) * 0.4)   # 一部だけ画像の外にはみ出した列
+    if some.any():
+        out[some] = np.nanmedian(rows[:, some], axis=0)
+    return out
+
+
+def _fit_line(y, x):
+    """外れた点に引っぱられないように、直線を当てる。戻り値は (y が0の所の x, 傾き)。"""
+    best = None
+    for slope in np.linspace(-0.024, 0.024, 49):
+        flat = np.sort(x - slope * y)
+        k = max(3, int(len(flat) * 0.6))   # 6割の点がいちばん狭く集まる所を中心とする
+        i = int((flat[k - 1:] - flat[:len(flat) - k + 1]).argmin())
+        mid = float(np.median(flat[i:i + k]))
+        cost = np.minimum(np.abs(flat - mid), LINE_PX / 2).sum() + abs(slope) * 20
+        if best is None or cost < best[0]:
+            best = cost, mid, float(slope)
+    return best[1:]
+
+
+def _settle_edge(a, line, side):
+    """見つけた線を、紙の端にぴったり合わせる。side は、紙が線の右にあれば -1、左にあれば 1。
+
+    外から内へ見て、平らな紙が2.5mm以上続き始める所を端とする。下に重なったページの線は、
+    間が狭いので飛ばされる。戻り値は ((横位置, 傾き), 合わせられたか)。
+    """
+    n = a.shape[1]
+    if side > 0:   # 左右を裏返して、紙が右にある場合にそろえる
+        (x, slope), ok = _settle_edge(a[:, ::-1], (n - 1 - line[0], -line[1]), -1)
+        return (n - 1 - x, -slope), ok
+    x, slope = line
+    away, rows, y = _along(a, line, -1.5 * LINE_PX, 8 * LINE_PX)
+    curve, run = _middle(rows), round(2.5 * LINE_PX)
+    near = curve[:round(3 * LINE_PX)]
+    if not np.isnan(near).any() and np.nanmedian(curve[round(1.5 * LINE_PX):round(4 * LINE_PX)]) < 200:
+        jump = np.abs(near[4:] - near[:-4])   # 暗いページは平らとは限らないので、明暗の境目そのものに合わせる
+        i = int(jump.argmax())
+        return ((x + away[i + 2] + 2, slope), True) if jump[i] > 30 else (line, False)
+    for i in range(len(away) - run):
+        part = curve[i:i + run]
+        if np.isnan(part).any():
+            continue
+        paper = np.median(part)
+        if np.abs(part - paper).max() > 2.2 or i and abs(curve[i - 1] - paper) <= 2.2:
+            continue
+        if i == 0:
+            break   # 線の外まで紙が続いている
+        start, points = max(0, i - round(1.2 * LINE_PX)), []
+        for t in range(0, 240, 10):   # 区間ごとの位置から、傾きも合わせ直す
+            flat = np.abs(_middle(rows[t:t + 10])[start:i + round(1.2 * LINE_PX)] - paper) <= 3
+            rough = np.nonzero(~flat)[0]
+            if len(rough) and rough[-1] + 1 < len(flat):
+                points.append((y[t + 5], away[start + rough[-1] + 1]))
+        if len(points) < 10:
+            return (x + away[i], slope), True
+        move, turn = _fit_line(*np.array(points, float).T)
+        return (x + move, slope + turn), True
+    return line, False
+
+
+def _bright_start(curve, away, flip=None):
+    """のどの近くの明るさの並びから、影が終わって明るいページが始まる位置を求める。なければ None。
+
+    flip は、明るいページが左にあるか。None なら調べる。戻り値は (位置, flip)。
+    """
+    k = round(LINE_PX)
+    left, right = curve[:k].mean(), curve[-k:].mean()
+    if curve[k:-k].min() < min(left, right) - 12:   # 両側から暗くなる影は、いちばん暗い所
+        return away[k + int(curve[k:-k].argmin())], flip
+    if flip is None:
+        flip = right < left
+    if flip:
+        curve, away = curve[::-1], away[::-1]
+    low, high = curve[:k].mean(), curve[-k:].mean()
+    if high - low < 4:
+        return None, flip
+    # 段差がはっきりしていれば真ん中、ぼけた影なら明るくなりきる手前を境目とする
+    dark = np.nonzero(curve < low + (high - low) * (0.5 if high - low > 25 else 0.85))[0]
+    return (away[dark[-1] + 1] if len(dark) and dark[-1] + 1 < len(curve) else None), flip
+
+
+def _settle_gutter(a, line):
+    """見つけた線を、のどの境目に合わせる。戻り値は (横位置, 傾き)。"""
+    x, slope = line
+    for reach in (3.5, 2.5):
+        away, rows, y = _along(a, (x, slope), -reach * LINE_PX, reach * LINE_PX)
+        curve = _middle(rows)
+        if np.isnan(curve).any():
+            break
+        at, flip = _bright_start(curve, away)
+        points = []
+        for t in range(0, 240, 10):
+            part = _middle(rows[t:t + 10])
+            spot = None if np.isnan(part).any() else _bright_start(part, away, flip)[0]
+            if spot is not None:
+                points.append((y[t + 5], spot))
+        if len(points) < 10:
+            return x + (at or 0), slope
+        move, turn = _fit_line(*np.array(points, float).T)
+        x, slope = x + move, slope + turn
+    return x, slope
+
+
+def _paper_ends(a, x0, xg, x1, ends=0.8, settle=True):
+    """左右のページの、上下の紙の端を探す。x0, xg, x1 は左端、のど、右端の横位置。
+
+    のどで左右がつながり、左右の高さが同じで、上と下が平行に近い組を選ぶ。戻り値は
+    (上の左, 上の右, 下の左, 下の右) で、どれも (縦位置, 傾き, 中央の横位置, 見つけ方)。
+    見つけ方は、線を見つけたら "line"、ほかの端から補ったら "guess"、画像の端なら ""。
+    """
+    h = len(a)
+    choices = {}   # (左右, 上下) ごとの候補。(点数, 縦位置, 傾き, 中央の横位置, 見つけ方)
+    for v, (p, q) in enumerate(((x0 + 2 * LINE_PX, xg - 3 * LINE_PX), (xg + 3 * LINE_PX, x1 - 2 * LINE_PX))):
+        p, q = int(max(p, 0)), int(min(q, a.shape[1]))
+        part, mid = a[:, p:q].T, (p + q) / 2
+        for u, (low, high, border) in enumerate(((0, 0.16 * h, 0.0), (0.84 * h, h, float(h)))):
+            found = []
+            for value, at, slope in _find_lines(part, low, high, ends):
+                if not 5 < at < h - 6:
+                    continue
+                if settle:
+                    (at, slope), ok = _settle_edge(part, (at, slope), 1 if u else -1)
+                    value += 0.25 * ok
+                found.append((value, at, slope, mid, "line"))
+            choices[v, u] = found + [(0.45, border, 0.0, mid, "")]
+
+    def at_gutter(e):
+        return e[1] + e[2] * (xg - e[3])
+
+    guesses = []
+    for v, u in choices:   # 反対のページとのどでつながり、向かい側の端と平行な線
+        beside, facing = choices[1 - v, u][0], choices[v, 1 - u][0]
+        if beside[4] and facing[4]:
+            mid = facing[3]
+            guesses.append(((v, u), (0.95, at_gutter(beside) - facing[2] * (xg - mid), facing[2], mid, "guess")))
+    for key, guess in guesses:
+        choices[key].append(guess)
+
+    def differ(p, q, free, rate):
+        return rate * max(0, abs(p - q) / LINE_PX - free)
+
+    best, pick = -99.0, None
+    for a1 in choices[0, 0]:
+        for a2 in choices[1, 0]:
+            top = a1[0] + a2[0] - differ(at_gutter(a1), at_gutter(a2), 0.7, 0.25)
+            for b1 in choices[0, 1]:
+                for b2 in choices[1, 1]:
+                    value = top + b1[0] + b2[0] - differ(at_gutter(b1), at_gutter(b2), 0.7, 0.25) \
+                        - differ(b1[1] - a1[1], b2[1] - a2[1], 0.7, 0.15) \
+                        - sum(0.6 * max(0, np.degrees(abs(p[2] - q[2])) - 0.35) for p, q in ((a1, b1), (a2, b2)))
+                    if value > best:
+                        best, pick = value, (a1, a2, b1, b2)
+    return tuple(e[1:] for e in pick)
+
+
+def _cross(upright, level):
+    """縦に近い線（横位置, 傾き, 基準の縦位置）と横に近い線（縦位置, 傾き, 基準の横位置, …）の交点。"""
+    (x, s, yc), (y, t, xc) = upright, level[:3]
+    v = (y + t * (x - s * yc - xc)) / (1 - t * s)
+    return x + s * (v - yc), v
+
+
+def straight_quads(size, x):
+    """画像の端までを使い、左から x 画素の所で垂直に分けるときの、左右のページの四隅。"""
+    w, h = size
+    return ((0, 0), (x, 0), (x, h), (0, h)), ((x, 0), (w, 0), (w, h), (x, h))
+
+
+def find_spread(img, dpi=None):
+    """見開きの、左右のページの四隅を探す。戻り値は ((左ページ, 右ページ), 判定)。
+
+    四隅は、左上、右上、右下、左下の順の (横, 縦) の画素の位置。紙の外の背景が写っていなければ、
+    画像の端までを使って垂直に分ける。
+    """
+    w, h = img.size
+    if w <= h:
+        return straight_quads(img.size, w // 2), UNKNOWN
+    if img.mode.startswith("I"):
+        img = Image.fromarray((np.asarray(img) >> 8).astype(np.uint8))
+    elif img.mode in ("P", "PA", "RGBA", "LA"):
+        img = _to_rgb(img, None)
+    plain = find_gutter(img)
+    flat = straight_quads(img.size, plain[0]), plain[1]
+    k = LINE_PX / (cut_pixels(100, dpi, h) / 100)
+    if h * k < 400 or k > 3:
+        return flat
+    levels = np.asarray(img.convert("L"))[::7, ::7]
+    if ((levels > 5) & (levels < 250)).mean() < 0.02:
+        return flat   # 白黒2値の画像。紙と背景の明るさの差が残っていない
+    a = np.asarray(img.convert("L").resize((round(w * k), round(h * k)), Image.Resampling.BOX), np.float32)
+    H, W = a.shape
+    # のどの位置が決まる前に、紙のある高さをおおまかに調べる
+    rough = _paper_ends(a, 0.25 * W, 0.52 * W, 0.92 * W, 0.6, settle=False)
+    y0, y1 = int(max(rough[0][0], rough[1][0])) + 12, int(min(rough[2][0], rough[3][0])) - 12
+    part, yc = a[y0:y1], (y0 + y1) / 2
+    sides = []
+    for low, high, side, border in ((4, 0.3 * W, -1, 0.0), (0.7 * W, W - 4, 1, float(W))):
+        found = []
+        for value, x, slope in _find_lines(part, low, high, 0.8):
+            (x, slope), ok = _settle_edge(part, (x, slope), side)
+            found.append((value + 0.25 * ok, x, slope))
+        sides.append(found + [(0.35, border, 0.0)])
+    best, pick = -99.0, None
+    for g in _find_lines(part, 0.34 * W, 0.68 * W, 0.4, every=2):
+        for p in sides[0]:
+            for q in sides[1]:
+                value = 1.5 * g[0] + 0.7 * p[0] + 0.7 * q[0] \
+                    - 0.12 * max(0, abs(2 * g[1] - p[1] - q[1]) / LINE_PX - 1)   # 左右のページは同じ幅
+                if value > best:
+                    best, pick = value, (p, g, q)
+    if pick is None:
+        # のどの線が見えない。両側の紙の端が分かれば、その間で分ける
+        p, q = sides[0][0], sides[1][0]
+        if p[1] == 0 and q[1] == W:
+            return flat
+        pick, clear = (p, (0, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2), q), False
+    else:
+        clear = pick[1][0] > 0.9
+        pick = pick[0], (0, *_settle_gutter(part, pick[1][1:])), pick[2]
+    left, gutter, right = ((x, slope, yc) for _, x, slope in pick)
+    ends = _paper_ends(a, left[0], gutter[0], right[0])
+    # コマ枠を紙の端と取り違えないよう、上の角から下の角まで続いているかを確かめ直す
+    for side, (top, bottom) in enumerate((ends[0::2], ends[1::2])):
+        x, slope, _ = edge = (left, right)[side]
+        if x in (0, W):
+            continue
+        y0, y1 = int(_cross(edge, top)[1]) + 8, int(_cross(edge, bottom)[1]) - 8
+        x += slope * ((y0 + y1) / 2 - yc)
+        if not _find_lines(a[max(0, y0):y1], x - 20, x + 20, 0.8):
+            left, right = ((0.0, 0.0, yc), right) if side == 0 else (left, (float(W), 0.0, yc))
+            clear = False
+            ends = _paper_ends(a, left[0], gutter[0], right[0])
+    if left[0] == 0 and right[0] == W and not any(e[3] for e in ends):
+        return flat   # 背景が写っていない
+    middle = [_cross(gutter, e) for e in ends]   # のどの角。上の左, 上の右, 下の左, 下の右
+    for i in (0, 2):   # 左右のページの角がほとんど同じ所なら、1つにまとめる
+        if abs(middle[i][1] - middle[i + 1][1]) < LINE_PX:
+            middle[i] = middle[i + 1] = tuple((p + q) / 2 for p, q in zip(middle[i], middle[i + 1]))
+    quads = ((_cross(left, ends[0]), middle[0], middle[2], _cross(left, ends[2])),
+             (middle[1], _cross(right, ends[1]), _cross(right, ends[3]), middle[3]))
+    quads = tuple(tuple((round(float(max(0, min(x / k, w))), 1), round(float(max(0, min(y / k, h))), 1))
+                        for x, y in quad) for quad in quads)
+    (w1, h1), (w2, h2) = map(quad_size, quads)
+    if min(w1, h1, w2, h2) < 0.25 * h:
+        return flat
+    same = abs(w1 - w2) < 0.04 * (w1 + w2) / 2 and abs(h1 - h2) < 0.015 * (h1 + h2) / 2
+    return quads, SURE if clear and same and all(e[3] != "guess" for e in ends) else MAYBE
+
+
+def quad_size(quad):
+    """四隅で囲まれたページを長方形に直したときの (幅, 高さ)。向かい合う辺の長さの平均。"""
+    a, b, c, d = np.asarray(quad, float)
+    return (max(1, round(float(np.hypot(*(b - a)) + np.hypot(*(c - d))) / 2)),
+            max(1, round(float(np.hypot(*(d - a)) + np.hypot(*(c - b))) / 2)))
+
+
+def flatten_page(img, quad):
+    """四隅 quad で囲まれたページを、まっすぐな長方形に直す。もともと水平と垂直なら、そのまま切り出す。"""
+    (ax, ay), (bx, by), (cx, cy), (dx, dy) = quad
+    if (ax, by, cx, dy) == (dx, ay, bx, cy) and all(float(v).is_integer() for p in quad for v in p):
+        x, y = min(int(ax), img.width - 1), min(int(ay), img.height - 1)
+        return img.crop((x, y, max(x + 1, int(cx)), max(y + 1, int(cy))))
+    w, h = quad_size(quad)
+    # 直した後の (u, v) から元の位置 (x, y) を求める式の、8つの係数
+    rows, values = [], []
+    for (u, v), (x, y) in zip(((0, 0), (w, 0), (w, h), (0, h)), quad):
+        rows += [[u, v, 1, 0, 0, 0, -x * u, -x * v], [0, 0, 0, u, v, 1, -y * u, -y * v]]
+        values += [x, y]
+    how = (w, h), Image.Transform.PERSPECTIVE, np.linalg.solve(np.array(rows, float), values).tolist(), \
+        Image.Resampling.BICUBIC
+    mode = img.mode
+    if mode.startswith("I"):   # 16ビットのグレー
+        out = Image.fromarray(_edge_pad(np.asarray(img).astype(np.float32))).transform(*_padded(how))
+        return Image.fromarray(np.clip(np.rint(np.asarray(out)), 0, 65535).astype(np.uint16))
+    if mode == "1":
+        img = img.convert("L")
+    elif mode in ("P", "PA", "LA"):
+        img = img.convert("RGBA" if mode != "P" or "transparency" in img.info else "RGB")
+    out = Image.fromarray(_edge_pad(np.asarray(img)), img.mode if img.mode == "CMYK" else None).transform(*_padded(how))
+    if mode == "1":
+        return out.point(lambda v: 255 if v >= 128 else 0).convert("1", dither=Image.Dither.NONE)
+    return out
+
+
+def _edge_pad(a):
+    """端の画素のすぐ外まで補間で参照しても黒くならないよう、周りを4画素広げる。"""
+    return np.pad(a, ((4, 4), (4, 4)) + ((0, 0),) * (a.ndim - 2), mode="edge")
+
+
+def _padded(how):
+    """変換の式を、_edge_pad で広げた画像に合わせる。"""
+    size, kind, (a, b, c, d, e, f, g, h), sampling = how
+    return size, kind, (a + 4 * g, b + 4 * h, c + 4, d + 4 * g, e + 4 * h, f + 4, g, h), sampling
+
+
+def trim_gutter(quads, cut):
+    """のどの線を中心に、cut 画素の帯を左右のページから除いた四隅。"""
+    if not cut:
+        return quads
+
+    def toward(p, q, step):
+        """p から q へ step 画素進んだ位置。"""
+        far = float(np.hypot(q[0] - p[0], q[1] - p[1]))
+        t = min(step, far - 1) / far if far > 1 else 0
+        return p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t
+
+    (a, b, c, d), (e, f, g, h) = quads
+    near, rest = cut // 2, cut - cut // 2
+    return (a, toward(b, a, near), toward(c, d, near), d), (toward(e, f, rest), f, g, toward(h, g, rest))
+
+
+def split_spread(img, quads, binding, cut=0):
+    """見開きを、左右のページの四隅 quads で分ける。戻り値は (先のページ, 後のページ)。"""
+    left, right = (flatten_page(img, quad) for quad in trim_gutter(quads, cut))
+    return (right, left) if binding == "右綴じ" else (left, right)
+
+
 # ---- 傾きの検知と補正（画面とは独立） ----
 
 SKEW_MAX = 5.0    # 自動で調べる傾きの範囲（度）
-SURE, MAYBE, UNKNOWN = "確か", "候補", "判定できない"
 
 
 def _skew_curves(a, angles):
@@ -1051,6 +1539,114 @@ def remove_shade(img, depth, keep=()):
     return Image.fromarray(out)
 
 
+BLUR_STEP = 4     # ぼけを測る帯の幅（mm）
+
+
+def _window_max(a, size, axis):
+    """axis の向きに、前後あわせて size 画素の中の最大値を取る。"""
+    a = np.moveaxis(a, axis, 0)
+    a = np.pad(a, ((size // 2, size - 1 - size // 2), (0, 0)), "edge")
+    done = 1
+    while done < size:   # 幅を倍にしながら重ねる
+        step = min(done, size - done)
+        a = np.maximum(a[:-step], a[step:])
+        done += step
+    return np.moveaxis(a, 0, axis)
+
+
+def find_blur(img, dpi=None):
+    """紙が浮いてできた、左右の端の近くのぼけを調べる。
+
+    縦長の帯ごとに、上下の輪郭の鋭さを、周りの濃淡の差に対する割合で測る。薄いだけの字は、ぼけとみなさない。
+    ページのふつうの鋭さと比べて、端から続けて鈍くなっている所を探す。
+    戻り値は ((鋭さが落ちた割合（%）, 左の範囲, 右の範囲), 判定)。範囲は幅に対する比率で、広く鈍い側だけに入る。
+    """
+    nothing = (0, 0.0, 0.0), UNKNOWN
+    if img.mode in ("1", "CMYK"):
+        return nothing
+    mm = cut_pixels(100, dpi, img.height) / 100
+    if img.mode.startswith("I"):   # 16ビットのグレー
+        img = Image.fromarray((np.asarray(img) >> 8).astype(np.uint8))
+    elif img.mode != "L":
+        img = img.convert("RGB").convert("L")
+    k = min(1, 300 / 25.4 / mm)   # 細かすぎる画像は、300dpiにそろえて測る
+    if k < 1:
+        img, mm = img.resize((round(img.width * k), round(img.height * k)), Image.Resampling.BOX), mm * k
+    a = np.asarray(img, np.float32)
+    a = a[round(3 * mm):len(a) - round(3 * mm)]
+    n, step = max(3, round(1.2 * mm)), BLUR_STEP * mm
+    if len(a) < 50 * mm or a.shape[1] < 10 * step:
+        return nothing
+    contrast = _window_max(_window_max(a, n, 0), n, 1) + _window_max(_window_max(-a, n, 0), n, 1)
+    contrast = contrast[1:-1]
+    slope = np.abs(a[2:] - a[:-2])
+    edge = (contrast > 50) & (slope > 0.15 * contrast) & (slope == _window_max(slope, max(3, round(0.6 * mm)), 0))
+    sharp = []
+    for i in range(int(a.shape[1] / step)):
+        x = slice(round(i * step), round((i + 1) * step))
+        on = edge[:, x]
+        sharp.append(float(np.percentile(slope[:, x][on] / contrast[:, x][on], 75)) if on.sum() > mm * mm else None)
+    known = [v for v in sharp if v is not None]
+    if len(known) < 5:
+        return nothing   # 文字や絵が少なすぎる
+    usual = float(np.median(known))
+
+    def side(values):
+        """端から続けて鈍い帯の、(落ち方の合計, いちばん落ちた割合, 帯の数)。"""
+        drops, end = [], 0
+        for i, v in enumerate(values[:len(values) // 2]):
+            if v is None:   # 余白
+                continue
+            if v > usual * 0.9:
+                break
+            drops.append(1 - v / usual)
+            end = i + 1
+        if end <= 1:   # 端の帯だけなら、紙の縁の影や切り残しで、ぼけではない
+            return 0.0, 0.0, 0
+        return sum(drops), max(drops, default=0.0), end
+
+    left, right = side(sharp), side(sharp[::-1])
+    rest = a.shape[1] / step - len(sharp)   # 右端の、帯に足りない残り
+    if left[0] > right[0]:
+        return (round(left[1] * 100), left[2] * step / a.shape[1], 0.0), MAYBE
+    return (round(right[1] * 100), 0.0, (right[2] + rest) * step / a.shape[1] if right[2] else 0.0), MAYBE
+
+
+def sharpen(img, band, power, dpi=None):
+    """左右の端の近くだけ、輪郭を強調する。band は (左の範囲, 右の範囲)（幅に対する比率）、power は強さ（%）。
+
+    範囲の内側の境目では、5mmかけて少しずつ効かせる。明るさだけを変え、色はずらさない。
+    """
+    if img.mode in ("1", "CMYK"):
+        raise ValueError("白黒2値とCMYKの画像は、ぼけの補正に対応していません")
+    mode, dots = img.mode, cut_pixels(100, dpi, img.height) / 100
+    if mode in ("P", "PA", "LA"):
+        img = img.convert("RGBA" if mode != "P" or "transparency" in img.info else "RGB")
+    out = np.array(img)
+    top = 65535.0 if mode.startswith("I") else 255.0
+    h, w = out.shape[:2]
+    x, fade = np.arange(w) + 0.5, 5 * dots
+    weight = np.maximum(*(np.clip((size * w - away) / fade, 0, 1) if size > 0 else np.zeros(w)
+                          for size, away in zip(band, (x, w - x))))
+    r = 2 * dots / (300 / 25.4)   # 300dpiで2画素
+    pad = int(4 * r) + 4
+    used = np.nonzero(weight)[0]
+    groups = np.split(used, np.nonzero(np.diff(used) > 1)[0] + 1) if len(used) else []
+    for group in groups:
+        x0, x1 = int(group[0]), int(group[-1]) + 1
+        p, q = max(0, x0 - pad), min(w, x1 + pad)
+        part = out[:, p:q].reshape(h, q - p, -1)
+        colors = min(3, part.shape[2])   # 透明度は変えない
+        value = part[..., :colors].astype(np.float32) * (255 / top)
+        grey = value[..., 0] if colors == 1 else value @ np.array([0.299, 0.587, 0.114], np.float32)
+        diff = grey - _box(grey, r)
+        diff *= np.clip((np.abs(diff) - 2) / 3, 0, 1)   # 紙のざらつきは強めない
+        diff = (diff * (power / 100))[:, x0 - p:x1 - p, None] * weight[None, x0:x1, None].astype(np.float32)
+        fixed = np.clip(value[:, x0 - p:x1 - p] + diff, 0, 255) * (top / 255)
+        out[:, x0:x1].reshape(h, x1 - x0, -1)[..., :colors] = np.rint(fixed)
+    return Image.fromarray(out.astype(np.uint16) if mode.startswith("I") else out)
+
+
 def boost(img):
     """淡い影が見えるように、いちばん広い明るさの周りだけ明暗を強める。"""
     grey = img.convert("L")
@@ -1174,12 +1770,16 @@ class App:
         self.book.pack(fill="both", expand=True)
         page = ttk.Frame(self.book)
         self.book.add(page, text="  カバー分割  ")
+        self.split = SplitPane(self, options["split_names"], options["split_cut_mm"], options["split_paper"])
+        self.book.add(self.split.frame, text="  見開き分割  ")
         self.join = JoinPane(self, options["join_name"], options["join_auto"])
         self.book.add(self.join.frame, text="  見開き結合  ")
         self.skew = SkewPane(self, options["skew_min"], options["skew_trim"])
         self.book.add(self.skew.frame, text="  傾き補正  ")
         self.shade = ShadePane(self, options["shade_min"], options["shade_depth"])
         self.book.add(self.shade.frame, text="  しわ補正  ")
+        self.blur = BlurPane(self, options["blur_min"], options["blur_power"])
+        self.book.add(self.blur.frame, text="  ぼけ補正  ")
         self.book.bind("<<NotebookTabChanged>>", lambda e: self.current().cv.focus_set())
         self.book.bind("<FocusIn>", self.on_book_focus)
 
@@ -1290,7 +1890,7 @@ class App:
 
     def moved(self, paths):
         """変換前の画像を移したことを、すべてのタブに伝える。paths は {元のパス: 移した先}。"""
-        for tab in (self, self.join, self.skew, self.shade):
+        for tab in (self, self.split, self.join, self.skew, self.shade, self.blur):
             tab.follow(paths)
 
     def follow(self, paths):
@@ -1344,7 +1944,7 @@ class App:
 
     def current(self):
         """開いているタブ。"""
-        return (self, self.join, self.skew, self.shade)[self.book.index("current")]
+        return (self, self.split, self.join, self.skew, self.shade, self.blur)[self.book.index("current")]
 
     def poll_drop(self):
         """ドロップされたファイルがあれば、開いているタブで開く。"""
@@ -1393,15 +1993,19 @@ class App:
         store_settings({p: {"save": self.part_on[p].get(), "name": self.part_name[p].get()} for p in PARTS},
                        {"auto": self.auto.get(), "cut_mm": self.cut_mm, "join_name": self.join.name.get(),
                         "join_auto": self.join.auto.get(), "jpeg_quality": self.quality,
+                        "split_names": [v.get() for v in self.split.names], "split_cut_mm": self.split.cut_mm,
+                        "split_paper": self.split.paper.get(),
                         "skew_min": self.skew.limit, "skew_trim": self.skew.trim.get(),
                         "shade_min": self.shade.limit, "shade_depth": self.shade.depth,
+                        "blur_min": self.blur.limit, "blur_power": self.blur.power,
                         "place": {tab: v.get() for tab, v in self.place.items()}})
 
     def close(self):
-        if not (self.skew.may_close() and self.shade.may_close()):
+        panes = self.split, self.skew, self.shade, self.blur
+        if not all(pane.may_close() for pane in panes):
             return
-        self.skew.close()
-        self.shade.close()
+        for pane in panes:
+            pane.close()
         self.store()
         self.root.after_cancel(self.poll_id)
         self.root.destroy()
@@ -2342,6 +2946,9 @@ class SkewPane:
     COLUMNS = 3
     DETAIL = 2400   # 大きな表示に使う画像の、長い辺の画素数
     NAME, FOUND = "傾き補正", "傾きあり"   # タブの名前と、直す候補の一覧の名前
+    OTHER = UNKNOWN   # もう1つの一覧の名前
+    NOTHING = "傾きが0度のページです。角度か、切り落とす幅を変えると選べます"   # 直す内容がないページを選ぼうとしたとき
+    VERB, VIEWS = ("直して", "直す"), ("補正前", "補正後")
     HELP = ("矢印：ページを移る　Space：選ぶ・外す　Tab：補正前と後の切り替え\n"
             "Shift＋←→：0.05度ずつ　画像をクリック：拡大　水色の線をドラッグ：切り落とす位置")
 
@@ -2369,7 +2976,7 @@ class SkewPane:
         app.add_out_button(bar, self.choose_out, self.NAME)
         ttk.Button(bar, text="表示中を全部選ぶ", command=lambda: self.check_all(True)).pack(side="left")
         ttk.Button(bar, text="全部外す", command=lambda: self.check_all(False)).pack(side="left", padx=6)
-        self.save_text = tk.StringVar(value="選んだページを直して保存 (Enter)")
+        self.save_text = tk.StringVar(value=f"選んだページを{self.VERB[0]}保存 (Enter)")
         self.save_button = ttk.Button(bar, textvariable=self.save_text, command=self.save)
         self.save_button.pack(side="right")
         self.stop_button = ttk.Button(bar, text="中止", command=self.stop, state="disabled")
@@ -2381,7 +2988,7 @@ class SkewPane:
         bar2.pack(fill="x")
         self.kind = tk.StringVar(value=self.FOUND)
         self.kind_text = {}
-        for kind in (self.FOUND, UNKNOWN, "全ページ"):
+        for kind in (self.FOUND, self.OTHER, "全ページ"):
             self.kind_text[kind] = tk.StringVar(value=kind)
             ttk.Radiobutton(bar2, textvariable=self.kind_text[kind], value=kind, variable=self.kind,
                             command=self.on_kind).pack(side="left", padx=(0, 10))
@@ -2407,8 +3014,8 @@ class SkewPane:
         right.pack(side="left", fill="both", expand=True)
         row = ttk.Frame(right, padding=(0, 0, 0, 6))
         row.pack(fill="x")
-        self.after = tk.BooleanVar(value=True)
-        for value, label in ((False, "補正前"), (True, "補正後")):
+        self.after = tk.IntVar(value=1)
+        for value, label in enumerate(self.VIEWS):
             ttk.Radiobutton(row, text=label, value=value, variable=self.after, takefocus=False,
                             command=self.draw_view).pack(side="left", padx=(0, 8))
         self.add_detail(right, row)
@@ -2431,7 +3038,7 @@ class SkewPane:
         self.cv.bind("<Return>", lambda e: self.save())
         self.poll_id = self.root.after(120, self.poll)
 
-    # -- タブごとに違う部分。しわ補正のタブ（ShadePane）で置き換える --
+    # -- タブごとに違う部分。ほかの補正のタブで置き換える --
     def add_options(self, bar2):
         """上の欄に、調べ方と直し方の設定を置く。"""
         limit, trim = self.limit, self.trim_first
@@ -2477,14 +3084,25 @@ class SkewPane:
         self.cv.bind("<Shift-Left>", lambda e: self.turn(-0.05))
         self.cv.bind("<Shift-Right>", lambda e: self.turn(0.05))
 
-    def examine(self, img):
+    def arrived(self, page):
+        """調べた結果が届いたときに、ページの状態を整える。"""
+
+    def examine(self, img, dpi):
         """ページを調べる（別スレッド）。戻り値は (見つけた値, 判定)。"""
         return find_skew(img)
 
+    def templates(self):
+        """{部分: 名前の欄}。fixer が返す画像の部分と対応する。"""
+        return {"ページ": STEM}
+
+    def listed(self, page):
+        """OTHER の一覧に出すページか。"""
+        return page["level"] in (UNKNOWN, "開けない")
+
     def fixer(self, page):
-        """画像を受け取って、直した画像を返す関数。"""
+        """画像を受け取って、{部分: 直した画像} を返す関数。"""
         angle, crop = page["angle"], self.crop(page)
-        return lambda img: straighten(img, angle, crop)
+        return lambda img: {"ページ": straighten(img, angle, crop)}
 
     def preview(self, page, img):
         """大きな表示に使う画像の (同じ画像かを見分ける値, 作る関数)。"""
@@ -2523,7 +3141,7 @@ class SkewPane:
             return
         self.stop()
         self.pages = [{"path": p, "level": None, "found": 0.0, "angle": 0.0, "on": False, "touched": False,
-                       "saved": False, "photo": None, "size": None, "crop": None, "keep": []} for p in files]
+                       "saved": False, "photo": None, "size": None, "dpi": None, "crop": None, "keep": []} for p in files]
         self.index, self.cache, self.zoom = None, {}, None
         self.kind.set(self.FOUND)
         self.cv.yview_moveto(0)
@@ -2566,24 +3184,23 @@ class SkewPane:
             except IndexError:
                 return
             try:
-                img = load_image(path)[0]
-                angle, level = self.examine(img)
+                img, meta = load_image(path)
+                angle, level = self.examine(img, meta["dpi"])
                 size = img.size   # shrink は画像そのものを縮めることがある
-                self.queue.append((job, i, (angle, level, size, shrink(img, (self.THUMB_W, self.THUMB_H)))))
+                self.queue.append((job, i, (angle, level, size, meta["dpi"], shrink(img, (self.THUMB_W, self.THUMB_H)))))
             except Exception as e:
                 self.queue.append((job, i, e))
 
-    def write(self, job, tasks, quality):
+    def write(self, job, tasks, template, stay, quality):
         """選んだページを順に直して保存する（別スレッド）。"""
         for i, path, fix, folder in tasks:   # folder が None なら、元のフォルダーに保存する
             if job["stop"]:
                 return
             try:
                 img, meta = load_image(path)
-                template = {"ページ": STEM}
-                fixed = {"ページ": fix(img)}
+                fixed = fix(img)
                 if folder is None:
-                    paths, moved = save_in_place(fixed, meta, template, [path], KEEP[self.NAME], quality)
+                    paths, moved = save_in_place(fixed, meta, template, [path], KEEP[self.NAME], quality, stay)
                 else:
                     paths, moved = save_parts(fixed, meta, output_paths(template, path, folder), quality), {}
                 self.queue.append((job, i, (paths[0].parent, moved)))
@@ -2618,8 +3235,9 @@ class SkewPane:
                 elif isinstance(result, Exception):
                     page["level"] = "開けない"
                 else:
-                    page["found"], page["level"], page["size"], thumb = result
+                    page["found"], page["level"], page["size"], page["dpi"], thumb = result
                     page["angle"], page["photo"] = page["found"], ImageTk.PhotoImage(thumb)
+                    self.arrived(page)
                     self.choose(page)
             if changed:
                 self.refresh()
@@ -2683,14 +3301,14 @@ class SkewPane:
         """一覧に出すページを決め直して描く。"""
         lists = {
             self.FOUND: [i for i, p in enumerate(self.pages) if self.tilted(p) or p["on"] or p["saved"]],
-            UNKNOWN: [i for i, p in enumerate(self.pages) if p["level"] in (UNKNOWN, "開けない")],
+            self.OTHER: [i for i, p in enumerate(self.pages) if self.listed(p)],
             "全ページ": list(range(len(self.pages))),
         }
         for kind, rows in lists.items():
             self.kind_text[kind].set(f"{kind}（{len(rows)}）" if self.pages else kind)
         self.shown = lists[self.kind.get()]
         n = sum(p["on"] for p in self.pages)
-        self.save_text.set(f"選んだ{n}枚を直して保存 (Enter)" if self.pages else "選んだページを直して保存 (Enter)")
+        self.save_text.set(f"選んだ{n}枚を{self.VERB[0]}保存 (Enter)" if self.pages else f"選んだページを{self.VERB[0]}保存 (Enter)")
         self.draw_list()
         if self.job:
             self.status.set(f"{self.job['label']}… {self.job['done']}/{self.job['total']}枚")
@@ -2743,7 +3361,7 @@ class SkewPane:
         if page["level"] in (None, "開けない"):
             return
         if not page["on"] and not self.changed(page):
-            self.update_status("傾きが0度のページです。角度か、切り落とす幅を変えると選べます")
+            self.update_status(self.NOTHING)
             return
         page["on"], page["touched"] = not page["on"], True
         self.refresh()
@@ -3009,7 +3627,7 @@ class SkewPane:
         self.draw_view()
 
     def on_tab(self, _):
-        self.after.set(not self.after.get())
+        self.after.set((self.after.get() + 1) % len(self.VIEWS))
         self.draw_view()
         return "break"
 
@@ -3063,12 +3681,358 @@ class SkewPane:
         chosen = [(i, p["path"], self.fixer(p), None if in_place else self.out_dir or p["path"].parent / self.NAME)
                   for i, p in enumerate(self.pages) if p["on"]]
         if not chosen:
-            messagebox.showinfo(self.NAME, "直すページが選ばれていません。\n一覧の左上の印を押して選んでください。")
+            messagebox.showinfo(self.NAME, f"{self.VERB[1]}ページが選ばれていません。\n一覧の左上の印を押して選んでください。")
             return
+        template = self.templates()
+        for _, path, _, _ in chosen:
+            problem = check_names(template, path)
+            if problem:
+                messagebox.showwarning(self.NAME, problem)
+                return
         self.app.store()
-        quality = self.app.quality
-        self.start("保存しています", len(chosen), [lambda job: self.write(job, chosen, quality)], failed=[], folder="")
+        stay, quality = self.app.stay(self.NAME), self.app.quality
+        self.start("保存しています", len(chosen), [lambda job: self.write(job, chosen, template, stay, quality)], failed=[], folder="")
         self.refresh()
+
+
+class SplitPane(SkewPane):
+    """見開き分割のタブ。見開きの境目を調べて一覧にし、選んだ画像を左右の2ページに分けて保存する。
+
+    一覧、別スレッドの処理、保存は傾き補正のタブと同じ。page["found"] と page["angle"] には、左右のページの四隅が入る。
+    """
+    NAME, FOUND, OTHER = "見開き分割", "見開き", "要確認"
+    VERB, VIEWS = ("分割して", "分割する"), ("元の画像", "分割の線", "仕上がり")
+    HELP = ("矢印：画像を移る　Space：選ぶ・外す　Tab：表示の切り替え　画像をクリック：拡大\n"
+            "のどの線をドラッグ、Shift＋←→：分ける位置を動かす　四隅の丸をドラッグ：紙の角に合わせる")
+    ORDER_COLORS = ("#e8590c", "#1971c2")   # 先のページ, 後のページ
+    LOUPE, ZOOM = 240, 2   # 点や線を動かす間に出す拡大の、一辺の長さと、元の画像に対する倍率
+
+    def __init__(self, app, names, cut_mm, paper):
+        self.paper = tk.BooleanVar(value=paper)   # 紙の端に合わせるか。False なら、画像の端まで使って垂直に分ける
+        self.names = [tk.StringVar(value=v) for v in names]
+        self.cut_mm = cut_mm
+        self.full = (None, None)   # 拡大に使う、縮めていない画像。(ページのパス, 画像)
+        self.last = self.height = 0   # のどの線をつかんだ位置
+        super().__init__(app, None, None)
+
+    def add_options(self, bar2):
+        for b, label in (("右綴じ", "右綴じ（先のページが右）"), ("左綴じ", "左綴じ（先のページが左）")):
+            ttk.Radiobutton(bar2, text=label, value=b, variable=self.app.binding, takefocus=False,
+                            command=self.app.redraw).pack(side="left", padx=(10, 0))
+        self.app.binding.trace_add("write", lambda *_: self.draw_view())
+        ttk.Label(bar2, text="のどで切り落とす幅").pack(side="left", padx=(24, 4))
+        self.cut_text = tk.StringVar(value=f"{self.cut_mm:g}")
+        spin = ttk.Spinbox(bar2, textvariable=self.cut_text, from_=0, to=20, increment=0.5, width=5)
+        spin.pack(side="left")
+        spin.bind("<Return>", lambda e: self.cv.focus_set())
+        spin.bind("<FocusOut>", lambda e: self.cut_text.set(f"{self.cut_mm:g}"))
+        ttk.Label(bar2, text="mm").pack(side="left", padx=(4, 0))
+        self.cut_text.trace_add("write", self.on_cut)
+
+    def add_detail(self, right, row):
+        ttk.Label(row, text="分ける位置　左から").pack(side="left", padx=(12, 0))
+        self.line_text = tk.StringVar(value="0")
+        spin = ttk.Spinbox(row, textvariable=self.line_text, from_=1, to=99999, increment=1, width=7)
+        spin.pack(side="left", padx=4)
+        spin.bind("<Return>", lambda e: self.cv.focus_set())
+        spin.bind("<FocusOut>", lambda e: self.show_values())
+        self.line_text.trace_add("write", self.on_line)
+        ttk.Label(row, text="画素").pack(side="left")
+        row = ttk.Frame(right, padding=(0, 0, 0, 6))
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text="紙の端に合わせて、背景とゆがみを取り除く（全部の画像）", variable=self.paper,
+                        takefocus=False, command=self.on_paper).pack(side="left")
+        ttk.Button(row, text="見つけた位置に戻す", takefocus=False, command=self.reset).pack(side="left", padx=10)
+        row = ttk.Frame(right, padding=(0, 0, 0, 6))
+        row.pack(fill="x")
+        for var, label in zip(self.names, ("先のページの名前", "後のページの名前")):
+            ttk.Label(row, text=label).pack(side="left")
+            entry = ttk.Entry(row, textvariable=var, width=14)
+            entry.pack(side="left", padx=(4, 12))
+            entry.bind("<Return>", lambda e: self.cv.focus_set())   # 保存はせず、一覧に戻るだけ
+            var.trace_add("write", lambda *_: self.draw_view())
+        ttk.Label(row, text=f"{STEM}：元の名前", foreground="#666").pack(side="left")
+        self.cv.bind("<Shift-Left>", lambda e: self.nudge(-1))
+        self.cv.bind("<Shift-Right>", lambda e: self.nudge(1))
+
+    def examine(self, img, dpi):
+        return find_spread(img, dpi)
+
+    def arrived(self, page):
+        page["paper"] = page["found"]
+        page["found"] = page["angle"] = self.base(page)
+
+    def base(self, page):
+        """手で動かす前の四隅。"""
+        if self.paper.get():
+            return page["paper"]
+        return straight_quads(page["size"], round(self.middle(page["paper"])))
+
+    @staticmethod
+    def middle(quads):
+        """のどの線の、横位置の平均。"""
+        (_, b, c, _), (e, _, _, h) = quads
+        return (b[0] + c[0] + e[0] + h[0]) / 4
+
+    def templates(self):
+        return dict(zip(("先のページ", "後のページ"), (v.get() for v in self.names)))
+
+    def fixer(self, page):
+        quads, binding, cut = page["angle"], self.app.binding.get(), self.cut(page)
+        return lambda img: dict(zip(("先のページ", "後のページ"), split_spread(img, quads, binding, cut)))
+
+    def preview(self, page, img):
+        if self.after.get() != 2 or not page["size"] or page["level"] is None:
+            return None, lambda: img
+        quads, k = trim_gutter(page["angle"], self.cut(page)), img.width / page["size"][0]
+
+        def make():
+            """左右に分けた後のページを、すき間を空けて並べる。"""
+            left, right = (flatten_page(img, tuple((x * k, y * k) for x, y in quad)) for quad in quads)
+            gap = max(4, img.width // 60)
+            out = Image.new("RGB", (left.width + gap + right.width, max(left.height, right.height)), "#333")
+            out.paste(left, (0, 0))
+            out.paste(right, (left.width + gap, 0))
+            self.parted = (left.width / out.width, (left.width + gap) / out.width)
+            return out
+        return quads, make
+
+    def cut(self, page):
+        return cut_pixels(self.cut_mm, page["dpi"], page["size"][1])
+
+    def on_screen(self, p):
+        return self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale
+
+    def draw_marks(self, page, area):
+        if not self.after.get() or not page["size"] or page["level"] is None:
+            return
+        cv, (x0, y0, x1, y1) = self.view, area
+        if self.after.get() == 2:
+            x, w = self.origin[0], page["size"][0] * self.scale
+            self.draw_names(page, area, x + self.parted[0] * w, x + self.parted[1] * w)
+            return
+        color = "#ffa500" if self.doubtful(page) else "#00e5ff"
+        (a, b, c, d), (e, f, g, h) = ([self.on_screen(p) for p in quad] for quad in page["angle"])
+        if not self.zoom:   # 保存しない部分を暗くする
+            for shape in (((x0, y0), (x1, y0), f, e, b, a), ((x0, y1), (x1, y1), g, h, c, d),
+                          ((x0, y0), a, d, (x0, y1)), ((x1, y0), f, g, (x1, y1))):
+                cv.create_polygon(*shape, fill="black", stipple="gray50", outline="")
+        cut = self.cut(page)
+        if cut:   # のどで切り落とす帯
+            left, right = trim_gutter(page["angle"], cut)
+            band = [self.on_screen(p) for p in (left[1], right[0], right[3], left[2])]
+            cv.create_polygon(*band, fill="black", stipple="gray75", outline="")
+        lines = [(p, q, color) for p, q in ((a, b), (c, d), (d, a), (e, f), (f, g), (g, h))]
+        lines += [(p, q, "#ff2d55" if self.grab == "line" else color) for p, q in ((b, c), (e, h))]
+        for p, q, fill in lines:
+            seen = clip_line(*p, *q, (x0 - 8, y0 - 8, x1 + 8, y1 + 8))
+            if seen:
+                cv.create_line(*seen, fill=fill, width=2)
+        for i, p in enumerate((a, b, c, d, e, f, g, h)):
+            if x0 - 8 <= p[0] <= x1 + 8 and y0 - 8 <= p[1] <= y1 + 8:
+                fill = "#ff2d55" if isinstance(self.grab, list) and i in self.grab else color
+                cv.create_oval(p[0] - 5, p[1] - 5, p[0] + 5, p[1] + 5, fill=fill, outline="white")
+        self.draw_names(page, area, (b[0] + c[0]) / 2, (e[0] + h[0]) / 2)
+        if self.grab is not None:
+            self.draw_loupe(page, area, color)
+
+    def draw_loupe(self, page, area, color):
+        """動かしている点か線の周りを、元の画像の細かさで拡大する。つかんだ所の反対側に出す。"""
+        (_, b, c, _), _ = page["angle"]
+        if self.grab == "line":
+            y = max(b[1], min((self.height - self.origin[1]) / self.scale, c[1]))
+            x = b[0] + (c[0] - b[0]) * (y - b[1]) / (c[1] - b[1])
+        else:
+            x, y = [p for quad in page["angle"] for p in quad][self.grab[0]]
+        if self.full[0] != page["path"]:
+            try:
+                self.full = page["path"], load_image(page["path"])[0]
+            except Exception:
+                return   # 開いた後にファイルがなくなった
+        n, half = self.LOUPE, self.LOUPE / 2
+        left, top = round(x - half / self.ZOOM), round(y - half / self.ZOOM)
+        size = n // self.ZOOM
+        view = Image.new("RGB", (size, size), "#222")   # 画像の外は暗くする
+        img = self.full[1]
+        box = max(0, left), max(0, top), min(img.width, left + size), min(img.height, top + size)
+        if box[0] < box[2] and box[1] < box[3]:
+            view.paste(shrink(img.crop(box), (size, size)), (box[0] - left, box[1] - top))
+        self.loupe_photo = ImageTk.PhotoImage(view.resize((n, n), Image.Resampling.BICUBIC))
+        cv, (x0, y0, x1, y1) = self.view, area
+        sx, sy = self.on_screen((x, y))
+        ox = x1 - n - 8 if sx < (x0 + x1) / 2 else x0 + 8
+        oy = y1 - n - 8 if sy < (y0 + y1) / 2 else y0 + 8
+        cv.create_image(ox, oy, image=self.loupe_photo, anchor="nw")
+
+        def spot(p):
+            return ox + (p[0] - left) * self.ZOOM, oy + (p[1] - top) * self.ZOOM
+        for quad in page["angle"]:
+            points = [spot(p) for p in quad]
+            for p, q in zip(points, points[1:] + points[:1]):
+                seen = clip_line(*p, *q, (ox, oy, ox + n, oy + n))
+                if seen:
+                    cv.create_line(*seen, fill=color, width=1)
+        px, py = spot((x, y))
+        if self.grab != "line":
+            cv.create_oval(px - 5, py - 5, px + 5, py + 5, outline="#ff2d55", width=2)
+        cv.create_rectangle(ox, oy, ox + n, oy + n, outline="white", width=2)
+
+    def draw_names(self, page, area, end, start):
+        """左右のページに、保存するときの名前を出す。end は左ページの右端、start は右ページの左端。"""
+        cv, (x0, y0, x1, _) = self.view, area
+        template, path = self.templates(), page["path"]
+        sides = ((x0, min(max(end, x0), x1)), (max(min(start, x1), x0), x1))   # 左, 右
+        for i, part in enumerate(template):
+            left, right = sides[i if self.app.binding.get() == "左綴じ" else 1 - i]
+            if right - left < 40:
+                continue
+            own = check_names({part: template[part]}, path)
+            name = "使えない名前です" if own else file_stem(template[part], path) + path.suffix
+            text = f"{i + 1}　{name if len(name) <= 24 else name[:9] + '…' + name[-14:]}"
+            t = cv.create_text((left + right) / 2, y0 + 24, text=text, fill="white", font=("Yu Gothic UI", 11, "bold"))
+            bx0, by0, bx1, by1 = cv.bbox(t)
+            cv.create_rectangle(bx0 - 6, by0 - 2, bx1 + 6, by1 + 2, fill=self.ORDER_COLORS[i], outline="")
+            cv.tag_raise(t)
+
+    def show_values(self):
+        self.busy = True
+        page = None if self.index is None else self.pages[self.index]
+        self.line_text.set(str(round(self.middle(page["angle"]))) if page and page["size"] else "0")
+        self.busy = False
+
+    # -- 一覧 --
+    def tilted(self, page):
+        return page["level"] in (SURE, MAYBE)
+
+    def listed(self, page):
+        return page["level"] in (MAYBE, "開けない")
+
+    def doubtful(self, page):
+        """境目が決めきれず、まだ手で直してもいないページか。"""
+        return page["level"] == MAYBE and page["angle"] == page["found"]
+
+    def changed(self, page):
+        return True
+
+    def describe(self, page):
+        if page["level"] in (None, "開けない"):
+            return super().describe(page)
+        if page["saved"]:
+            return "保存済み", "#8ce99a"
+        if page["angle"] != page["found"]:
+            return "見開き（手動）", "#74c0fc"
+        if page["level"] == UNKNOWN:
+            return "縦長", "#aaa"
+        return ("見開き", "#ddd") if page["level"] == SURE else ("見開き ?", "#ffa94d")
+
+    # -- 分ける位置 --
+    def on_cut(self, *_):
+        try:
+            value = float(self.cut_text.get())
+        except ValueError:
+            return
+        if 0 <= value <= 20:
+            self.cut_mm = value
+            self.draw_view()
+
+    def ready(self):
+        return self.index is not None and self.pages[self.index]["level"] not in (None, "開けない")
+
+    def on_paper(self):
+        """紙の端に合わせるかを切り替える。手で直した画像は変えない。"""
+        for page in self.pages:
+            if page["size"]:
+                same, page["found"] = page["angle"] == page["found"], self.base(page)
+                if same:
+                    page["angle"] = page["found"]
+        self.show_values()
+        self.refresh()
+        self.draw_view()
+        self.cv.focus_set()
+
+    def hit(self, e):
+        """マウスの近くにある、四隅の番号の一覧か "line"（のどの線）。なければ None。"""
+        if not self.ready() or self.after.get() != 1:
+            return None
+        points = [self.on_screen(p) for quad in self.pages[self.index]["angle"] for p in quad]
+        near, i = min((float(np.hypot(e.x - x, e.y - y)), i) for i, (x, y) in enumerate(points))
+        if near <= 10:   # のどの角は左右のページで重なっていることが多いので、一緒に動かす
+            return [j for j, p in enumerate(points) if np.hypot(p[0] - points[i][0], p[1] - points[i][1]) <= 2]
+        for p, q in ((points[1], points[2]), (points[4], points[7])):
+            if p[1] - 8 <= e.y <= q[1] + 8 and abs(p[0] + (q[0] - p[0]) * (e.y - p[1]) / (q[1] - p[1]) - e.x) <= 7:
+                return "line"
+        return None
+
+    def on_hover(self, e):
+        found = self.hit(e)
+        self.view.config(cursor="" if found is None else "sb_h_double_arrow" if found == "line" else "fleur")
+
+    def on_press(self, e):
+        self.last, self.height = e.x, e.y
+        super().on_press(e)
+
+    def on_drag(self, e):
+        if self.grab == "line":
+            self.height = e.y
+            step = round((e.x - self.last) / self.scale)
+            if step:
+                self.last += step * self.scale
+                self.shift_line(step)
+            else:
+                self.draw_view()   # 拡大する高さだけが変わる
+        elif self.grab:
+            w, h = self.pages[self.index]["size"]
+            x, y = (e.x - self.origin[0]) / self.scale, (e.y - self.origin[1]) / self.scale
+            points = [p for quad in self.pages[self.index]["angle"] for p in quad]
+            for i in self.grab:
+                points[i] = max(0, min(round(x), w)), max(0, min(round(y), h))
+            self.set_quads((tuple(points[:4]), tuple(points[4:])))
+
+    def on_release(self, e):
+        super().on_release(e)
+        self.draw_view()
+
+    def on_line(self, *_):
+        text = self.line_text.get()
+        if not self.busy and self.ready() and text.isascii() and text.isdigit():
+            step = int(text) - round(self.middle(self.pages[self.index]["angle"]))
+            self.shift_line(step, show=False)
+
+    def nudge(self, step):
+        if self.ready():
+            self.shift_line(step)
+        return "break"
+
+    def shift_line(self, step, show=True):
+        """のどの線を横へ step 画素動かす。左右のページの端は越えない。"""
+        (a, b, c, d), (e, f, g, h) = self.pages[self.index]["angle"]
+        low = max(a[0], d[0]) + 20 - min(b[0], c[0], e[0], h[0])
+        high = min(f[0], g[0]) - 20 - max(b[0], c[0], e[0], h[0])
+        step = max(low, min(step, high))
+        b, c, e, h = ((x + step, y) for x, y in (b, c, e, h))
+        self.set_quads(((a, b, c, d), (e, f, g, h)), show)
+
+    def set_quads(self, quads, show=True):
+        """四隅を手で決める。動かした画像は、分割する画像として選ぶ。"""
+        page = self.pages[self.index]
+        for a, b, c, d in quads:   # 裏返るほど動かさない
+            if min(b[0], c[0]) - max(a[0], d[0]) < 10 or min(c[1], d[1]) - max(a[1], b[1]) < 10:
+                return
+        if quads != page["angle"]:
+            page.update(angle=quads, on=True, touched=True, saved=False)
+            self.refresh()
+            self.draw_view()
+        if show:
+            self.show_values()
+
+    def reset(self):
+        if self.ready():
+            page = self.pages[self.index]
+            page.update(angle=page["found"], touched=False, saved=False)
+            self.choose(page)
+            self.show_values()
+            self.refresh()
+            self.draw_view()
 
 
 class ShadePane(SkewPane):
@@ -3105,7 +4069,7 @@ class ShadePane(SkewPane):
                         command=self.draw_view).pack(side="left", padx=(12, 0))
         ttk.Button(row, text="枠を全部消す", takefocus=False, command=self.reset_keep).pack(side="left", padx=12)
 
-    def examine(self, img):
+    def examine(self, img, dpi):
         if img.mode in ("1", "CMYK"):
             return 0, UNKNOWN
         _, _, amount, share = find_shade(img, 30)   # 消す上限の設定が変わっても、濃さの表示は変わらない
@@ -3113,7 +4077,7 @@ class ShadePane(SkewPane):
 
     def fixer(self, page):
         depth, keep = self.depth, tuple(page["keep"])
-        return lambda img: remove_shade(img, depth, keep)
+        return lambda img: {"ページ": remove_shade(img, depth, keep)}
 
     def preview(self, page, img):
         after, strong, depth, keep = self.after.get(), self.strong.get(), self.depth, tuple(page["keep"])
@@ -3239,6 +4203,180 @@ class ShadePane(SkewPane):
         page.update(keep=keep, saved=False, on=page["on"] or bool(keep))   # 枠を描いたページは、直すページとして選ぶ
         self.refresh()
         self.draw_view()
+
+
+class BlurPane(SkewPane):
+    """ぼけ補正のタブ。のどの近くで紙が浮いてぼけたページを一覧にし、選んだページだけ、ぼけた側の輪郭を強調する。
+
+    一覧、別スレッドの処理、保存は傾き補正のタブと同じ。page["found"] と page["angle"] には鋭さの落ち方（%）、
+    page["band"] には直す範囲（左, 右。幅に対する比率）が入る。
+    """
+    NAME, FOUND = "ぼけ補正", "ぼけあり"
+    NOTHING = "直す範囲がないページです。画像の左端か右端の線を内側へドラッグすると選べます"
+    HELP = ("矢印：ページを移る　Space：選ぶ・外す　Tab：補正前と後の切り替え　画像をクリック：拡大\n"
+            "水色の線をドラッグ：直す範囲を変える（線から外側の端までを直します）")
+
+    def __init__(self, app, limit, power):
+        self.power = power        # 輪郭を強調する強さ（%）
+        self.redo = None          # 強さを変えた後、表示を描き直す予約
+        self.still = None         # 線を動かす間、表示を作り直さないための、動かす前の範囲
+        super().__init__(app, limit, None)
+
+    def add_options(self, bar2):
+        self.limit_text = tk.StringVar(value=str(self.limit))
+        self.power_text = tk.StringVar(value=str(self.power))
+        for var, low, high, step, attr, label, func in (
+                (self.limit_text, 5, 90, 5, "limit", "%以上鈍ったページを「ぼけあり」とする", self.on_limit),
+                (self.power_text, 10, 300, 10, "power", "%の強さで輪郭を強調する", self.on_power)):
+            spin = ttk.Spinbox(bar2, textvariable=var, from_=low, to=high, increment=step, width=4)
+            spin.pack(side="left", padx=(14, 4))
+            spin.bind("<Return>", lambda e: self.cv.focus_set())
+            spin.bind("<FocusOut>", lambda e, var=var, attr=attr: var.set(str(getattr(self, attr))))
+            ttk.Label(bar2, text=label).pack(side="left")
+            var.trace_add("write", func)
+
+    def add_detail(self, right, row):
+        ttk.Button(row, text="範囲を自動に戻す", takefocus=False, command=self.reset).pack(side="left", padx=12)
+        self.band_text = tk.StringVar()
+        ttk.Label(row, textvariable=self.band_text).pack(side="left")
+
+    def examine(self, img, dpi):
+        return find_blur(img, dpi)
+
+    def arrived(self, page):
+        amount, *band = page["found"]
+        page["found"] = page["angle"] = amount
+        page["auto"], page["band"] = tuple(band), tuple(band)
+
+    def fixer(self, page):
+        band, power, dpi = page["band"], self.power, page["dpi"]
+        return lambda img: {"ページ": sharpen(img, band, power, dpi)}
+
+    def preview(self, page, img):
+        band = self.still or page.get("band")
+        if not self.after.get() or not band or not any(band) or img.mode in ("1", "CMYK"):
+            return None, lambda: img
+        # 縮めた画像でも、保存するときと同じ太さで効かせる
+        dots = cut_pixels(100, page["dpi"], page["size"][1]) / 100 * img.width / page["size"][0]
+        power = self.power
+        return (band, power), lambda: sharpen(img, band, power, (dots * 25.4, img.height / BOOK_MM * 25.4))
+
+    def lines(self, page):
+        """直す範囲の境目の、画面での横位置（左, 右）。"""
+        w = page["size"][0] * self.scale
+        return self.origin[0] + page["band"][0] * w, self.origin[0] + (1 - page["band"][1]) * w
+
+    def draw_marks(self, page, area):
+        if not self.ready():
+            return
+        x0, y0, x1, y1 = area
+        for i, x in enumerate(self.lines(page)):
+            if x0 - 1 <= x <= x1 + 1:
+                self.view.create_line(x, y0 - 8, x, y1 + 8, width=2, fill="#ff2d55" if i == self.grab else "#00e5ff")
+
+    def show_values(self):
+        text = ""
+        if self.ready():
+            page = self.pages[self.index]
+            mm = page["size"][0] / (cut_pixels(100, page["dpi"], page["size"][1]) / 100)
+            text = "、".join(f"{name}の端から{v * mm:.0f}mm" for name, v in zip("左右", page["band"]) if v)
+            text = f"直す範囲：{text or 'なし'}"
+        self.band_text.set(text)
+
+    def describe(self, page):
+        if page["level"] in (None, "開けない"):
+            return super().describe(page)
+        text = f"ぼけ {page['found']}%"
+        if page["saved"]:
+            return text + " 保存済み", "#8ce99a"
+        if page["band"] != page["auto"]:
+            return ("" if page["level"] == UNKNOWN else text) + "（手動）", "#74c0fc"
+        if page["level"] == UNKNOWN:
+            return UNKNOWN, "#aaa"
+        return text, "#ffa94d" if self.tilted(page) else "#ddd"
+
+    def choose(self, page):
+        """どこまで読みやすくなるかは見ないと分からないので、最初から選んでおくことはしない。"""
+
+    def changed(self, page):
+        return any(page.get("band") or ())
+
+    def on_limit(self, *_):
+        text = self.limit_text.get()
+        if text.isascii() and text.isdigit() and 5 <= int(text) <= 90:
+            self.limit = int(text)
+            self.refresh()
+            self.update_status()
+
+    def on_power(self, *_):
+        text = self.power_text.get()
+        if text.isascii() and text.isdigit() and 10 <= int(text) <= 300 and int(text) != self.power:
+            self.power = int(text)
+            if self.redo:
+                self.root.after_cancel(self.redo)
+            self.redo = self.root.after(300, self.redraw)   # 続けて変えている間は描き直さない
+
+    def redraw(self):
+        self.redo = None
+        self.draw_view()
+
+    def close(self):
+        if self.redo:
+            self.root.after_cancel(self.redo)
+        super().close()
+
+    # -- 直す範囲 --
+    def ready(self):
+        return self.index is not None and self.pages[self.index]["level"] not in (None, "開けない")
+
+    def show(self, i):
+        self.still = None
+        super().show(i)
+
+    def hit(self, e):
+        if not self.ready():
+            return None
+        distance, i = min((abs(e.x - x), i) for i, x in enumerate(self.lines(self.pages[self.index])))
+        return i if distance <= 7 else None
+
+    def on_hover(self, e):
+        self.view.config(cursor="" if self.hit(e) is None else "sb_h_double_arrow")
+
+    def on_press(self, e):
+        self.still = self.pages[self.index]["band"] if self.ready() else None
+        super().on_press(e)
+
+    def on_drag(self, e):
+        if self.grab is None:
+            return
+        page, i = self.pages[self.index], self.grab
+        x = (e.x - self.origin[0]) / (page["size"][0] * self.scale)
+        band = list(page["band"])
+        band[i] = max(0.0, min(1 - x if i else x, 1 - band[1 - i]))
+        self.set_band(tuple(band))
+
+    def on_release(self, _):
+        self.grab = self.still = None
+        self.draw_view()
+
+    def set_band(self, band):
+        """直す範囲を手で決める。範囲があれば、直すページとして選ぶ。"""
+        page = self.pages[self.index]
+        if band == page["band"]:
+            return
+        page["band"] = band
+        page.update(on=self.changed(page), touched=True, saved=False)
+        self.show_values()
+        self.refresh()
+        self.draw_view()
+
+    def reset(self):
+        if self.ready():
+            page = self.pages[self.index]
+            page.update(band=page["auto"], saved=False, on=page["on"] and any(page["auto"]))
+            self.show_values()
+            self.refresh()
+            self.draw_view()
 
 
 def main():
