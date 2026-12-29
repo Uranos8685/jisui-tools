@@ -1,4 +1,4 @@
-"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きを左右に分け、別々の2ページを結合し、ページの傾き、しわの影、のどのぼけを直す。"""
+"""本のスキャン画像用のツール。カバーを表・裏・表そで・裏そで（と背）に分割し、見開きを左右に分け、別々の2ページを結合し、ページの傾き、しわの影、のどのぼけを直し、余白を切り落とす。"""
 import ctypes
 import io
 import json
@@ -36,13 +36,14 @@ DEFAULT_OPTIONS = {"auto": True, "cut_mm": 2.0, "join_name": "{前}-{後}", "joi
                    "skew_trim": True,   # 傾きを直してできるすき間を、切り落とすか（False なら端を引き延ばして埋める）
                    "shade_min": 6, "shade_depth": 20,   # しわの影。一覧に出す濃さと、消す濃さの上限（256段階のうち）
                    "blur_min": 20, "blur_power": 130,   # のどの近くのぼけ。一覧に出す鈍り方と、輪郭を強調する強さ（%）
+                   "trim_min": 2.0, "trim_same": True, "trim_keep": 3.0,   # 余白。一覧に出す幅、全ページでそろえるか、残す幅（mm）
                    "place": "move"}   # 保存方法。PLACES のどれか。読み込むと、タブごとの辞書になる
 # 保存方法を選ぶ欄の文字。{} は、変換前の画像を移すフォルダー（KEEP）の名前
 PLACES = {"move": "元の画像と入れ替え（元は「{}」へ）", "stay": "元の画像と同じ場所に保存（元も残す）",
           "separate": "別のフォルダーに保存（元も残す）"}
 KEEP = {"カバー分割": "分割前", "見開き分割": "見開き分割前", "見開き結合": "結合前", "傾き補正": "傾き補正前", "しわ補正": "しわ補正前",
-        "ぼけ補正": "ぼけ補正前"}
-SAME_NAME = ("傾き補正", "しわ補正", "ぼけ補正")   # 直した画像が必ず元と同じ名前になるタブ。元の画像を同じ場所には残せない
+        "ぼけ補正": "ぼけ補正前", "余白トリミング": "余白トリミング前"}
+SAME_NAME = ("傾き補正", "しわ補正", "ぼけ補正", "余白トリミング")   # 直した画像が必ず元と同じ名前になるタブ。元の画像を同じ場所には残せない
 SETTINGS = Path(__file__).with_name("jisui_tools_settings.json")
 # 縦線6本と横線2本の初期位置（画像の幅と高さに対する比率）
 DEFAULT_X = [0.0, 0.205, 0.482, 0.518, 0.795, 1.0]
@@ -242,7 +243,7 @@ def load_options():
     options = dict(DEFAULT_OPTIONS, place=dict.fromkeys(KEEP, DEFAULT_OPTIONS["place"]))
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        for key in ("auto", "join_auto", "skew_trim", "split_paper"):
+        for key in ("auto", "join_auto", "skew_trim", "split_paper", "trim_same"):
             if isinstance(saved.get(key), bool):
                 options[key] = saved[key]
         places = saved.get("place")
@@ -270,6 +271,10 @@ def load_options():
         for key, low, high in (("shade_min", 1, 60), ("shade_depth", 5, 60), ("blur_min", 5, 90), ("blur_power", 10, 300)):
             if type(saved.get(key)) is int and low <= saved[key] <= high:
                 options[key] = saved[key]
+        for key, low in (("trim_min", 0.5), ("trim_keep", 0)):
+            width = saved.get(key)
+            if isinstance(width, (int, float)) and not isinstance(width, bool) and low <= width <= 50:
+                options[key] = float(width)
         quality = saved.get("jpeg_quality")
         if type(quality) is int and 1 <= quality <= 100:
             options["jpeg_quality"] = quality
@@ -1647,6 +1652,83 @@ def sharpen(img, band, power, dpi=None):
     return Image.fromarray(out.astype(np.uint16) if mode.startswith("I") else out)
 
 
+TRIM_PX = 6       # 余白を調べるときの、1mmの画素数
+TRIM_EDGE = 1.5   # 画像の端からこの幅（mm）だけにあるものは、写り込んだ紙の縁とみなす
+
+
+def _spread(a, n):
+    """各点の周り n×n 画素の、明るさの最大と最小の差。"""
+    return _window_max(_window_max(a, n, 0), n, 1) + _window_max(_window_max(-a, n, 0), n, 1)
+
+
+def _long_runs(mask, n):
+    """縦か横に n 画素以上続いている所だけを残す。小さなごみを除くため。"""
+    out = np.zeros_like(mask)
+    for m, o in ((mask, out), (mask.T, out.T)):
+        if m.shape[0] < n:
+            continue
+        total = np.cumsum(np.pad(m, ((1, 0), (0, 0))), axis=0, dtype=np.int32)
+        full = total[n:] - total[:-n] == n
+        for i in range(n):
+            o[i: i + len(full)] |= full
+    return out
+
+
+def find_content(img, dpi=None):
+    """文字と絵の外側にある、余白の幅を調べる。戻り値は ((左, 上, 右, 下), 判定)。幅は画素数。
+
+    明るさが細かく変わる所を文字や絵とみなす。のどの影のようになだらかな所は余白に入る。
+    端まで絵がある辺と、白い紙でない辺は0。文字も絵もなければ、幅の代わりに None を返す。
+    """
+    w, h = img.size
+    if img.mode.startswith("I"):   # 16ビットのグレー
+        img = Image.fromarray(np.asarray(img).astype(np.float32) / 257)
+    elif img.mode in ("P", "PA", "RGBA", "LA"):
+        img = img.convert("RGBA")
+        img = Image.alpha_composite(Image.new("RGBA", img.size, "white"), img).convert("RGB")
+    elif img.mode not in ("L", "RGB"):
+        img = img.convert("L" if img.mode == "1" else "RGB")
+    k = min(1.0, TRIM_PX * 100 / max(1, cut_pixels(100, dpi, h)))
+    a = np.asarray(img.resize((max(1, round(w * k)), max(1, round(h * k))), Image.Resampling.BOX), np.float32)
+    if a.ndim == 3:   # 白い紙の上の、淡い色の絵を見落とさないように
+        a = a.min(axis=2)
+    edge = round(TRIM_EDGE * TRIM_PX)
+    if min(a.shape) < edge * 8:
+        return None, UNKNOWN
+    paper = float(np.percentile(a, 95))
+    change = _spread(a, 5)
+    inner = slice(edge, -edge), slice(edge, -edge)
+
+    def views(m):
+        """左, 上, 右, 下を、それぞれ先頭の行にした配列。"""
+        return m.T, m, m.T[::-1], m[::-1]
+
+    found = []
+    for level, run in ((24, 10), (12, 18)):   # 2つ目は、淡い絵を見落としていないかの確認用。淡いしみで迷わないよう、長いものだけを見る
+        mask = _long_runs(change > level, run)[inner]
+        small = _long_runs(change > level, 8)[inner] if not found else mask.copy()
+        for m, dots in zip(views(mask), views(small)):   # 端の汚れや縁のすぐ内側に何もなければ、その先の余白を調べる
+            rows = m[:edge].any(axis=1)
+            start = int(rows.argmax())
+            if rows[start] and start <= 2 and not rows[start:].all():
+                end = start + int(rows[start:].argmin())
+                m[:end] = dots[:end] = False
+        if not mask.any():
+            return None, UNKNOWN
+        sides = []
+        for m, dots, p in zip(views(mask), views(small), views(a[inner])):
+            depth = int(m.any(axis=1).argmax())
+            if depth > 1:   # すぐ外側にある小さなものは、ごみではなく、句点や濁点とみなす
+                near = max(0, depth - 2 * TRIM_PX)
+                depth = near + int(dots[near: depth + 1].any(axis=1).argmax())
+            empty = depth > 1 and paper >= 150 and np.median(p[:depth]) >= paper - 60
+            sides.append(edge + depth if empty else 0)
+        found.append(sides)
+    sure = all(a - b <= 2 * TRIM_PX for a, b in zip(*found))
+    margins = tuple(int(v / k) for v in found[0])
+    return margins, SURE if sure else MAYBE
+
+
 def boost(img):
     """淡い影が見えるように、いちばん広い明るさの周りだけ明暗を強める。"""
     grey = img.convert("L")
@@ -1780,6 +1862,8 @@ class App:
         self.book.add(self.shade.frame, text="  しわ補正  ")
         self.blur = BlurPane(self, options["blur_min"], options["blur_power"])
         self.book.add(self.blur.frame, text="  ぼけ補正  ")
+        self.trim = TrimPane(self, options["trim_min"], options["trim_same"], options["trim_keep"])
+        self.book.add(self.trim.frame, text="  余白トリミング  ")
         self.book.bind("<<NotebookTabChanged>>", lambda e: self.current().cv.focus_set())
         self.book.bind("<FocusIn>", self.on_book_focus)
 
@@ -1890,7 +1974,7 @@ class App:
 
     def moved(self, paths):
         """変換前の画像を移したことを、すべてのタブに伝える。paths は {元のパス: 移した先}。"""
-        for tab in (self, self.split, self.join, self.skew, self.shade, self.blur):
+        for tab in (self, self.split, self.join, self.skew, self.shade, self.blur, self.trim):
             tab.follow(paths)
 
     def follow(self, paths):
@@ -1944,7 +2028,7 @@ class App:
 
     def current(self):
         """開いているタブ。"""
-        return (self, self.split, self.join, self.skew, self.shade, self.blur)[self.book.index("current")]
+        return (self, self.split, self.join, self.skew, self.shade, self.blur, self.trim)[self.book.index("current")]
 
     def poll_drop(self):
         """ドロップされたファイルがあれば、開いているタブで開く。"""
@@ -1998,10 +2082,11 @@ class App:
                         "skew_min": self.skew.limit, "skew_trim": self.skew.trim.get(),
                         "shade_min": self.shade.limit, "shade_depth": self.shade.depth,
                         "blur_min": self.blur.limit, "blur_power": self.blur.power,
+                        "trim_min": self.trim.limit, "trim_same": self.trim.same.get(), "trim_keep": self.trim.keep,
                         "place": {tab: v.get() for tab, v in self.place.items()}})
 
     def close(self):
-        panes = self.split, self.skew, self.shade, self.blur
+        panes = self.split, self.skew, self.shade, self.blur, self.trim
         if not all(pane.may_close() for pane in panes):
             return
         for pane in panes:
@@ -3067,6 +3152,12 @@ class SkewPane:
         self.angle_text.trace_add("write", self.on_angle)
         ttk.Label(row, text="度（右への傾きが＋）").pack(side="left")
         ttk.Button(row, text="検知した値に戻す", takefocus=False, command=self.reset).pack(side="left", padx=10)
+        self.add_crop(right)
+        self.cv.bind("<Shift-Left>", lambda e: self.turn(-0.05))
+        self.cv.bind("<Shift-Right>", lambda e: self.turn(0.05))
+
+    def add_crop(self, right):
+        """表示中のページの、切り落とす幅の欄を置く。"""
         row = ttk.Frame(right, padding=(0, 0, 0, 6))
         row.pack(fill="x")
         ttk.Label(row, text="切り落とす幅").pack(side="left")
@@ -3081,8 +3172,6 @@ class SkewPane:
             var.trace_add("write", lambda *_, i=i: self.on_crop(i))
         ttk.Label(row, text="画素").pack(side="left", padx=(4, 0))
         ttk.Button(row, text="自動に戻す", takefocus=False, command=self.reset_crop).pack(side="left", padx=(10, 0))
-        self.cv.bind("<Shift-Left>", lambda e: self.turn(-0.05))
-        self.cv.bind("<Shift-Right>", lambda e: self.turn(0.05))
 
     def arrived(self, page):
         """調べた結果が届いたときに、ページの状態を整える。"""
@@ -4377,6 +4466,225 @@ class BlurPane(SkewPane):
             self.show_values()
             self.refresh()
             self.draw_view()
+
+
+class TrimPane(SkewPane):
+    """余白トリミングのタブ。文字と絵の外側にある余白を調べ、選んだページだけ切り落とす。
+
+    一覧、別スレッドの処理、切り落とす線は傾き補正のタブと同じ。page["angle"] はいつも0で、
+    page["margins"] に余白の幅（左, 上, 右, 下の画素数。文字も絵もなければ None）が入る。
+    """
+    NAME, FOUND = "余白トリミング", "余白あり"
+    NOTHING = "切り落とす余白がないページです。水色の線を内側へドラッグすると選べます"
+    VERB, VIEWS = ("切って", "切る"), ("元の画像", "切り落とす範囲")
+    HELP = ("矢印：ページを移る　Space：選ぶ・外す　Tab：線を隠す・出す　画像をクリック：拡大\n"
+            "水色の線をドラッグ：切り落とす位置を変える（そのページだけ）")
+
+    def __init__(self, app, limit, same, keep):
+        self.keep = keep          # 文字や絵の外側に残す余白（mm）
+        self.same_first = same
+        self.common = (0.0,) * 4  # 全ページでそろえるときに切る幅（左, 上, 右, 下。mm）
+        super().__init__(app, limit, None)
+
+    def add_options(self, bar2):
+        self.limit_text, self.keep_text = tk.StringVar(value=f"{self.limit:g}"), tk.StringVar(value=f"{self.keep:g}")
+        self.add_spin(bar2, self.limit_text, "limit", 0.5, self.on_limit)
+        ttk.Label(bar2, text="mm以上を「余白あり」とする").pack(side="left")
+        self.same = tk.BooleanVar(value=self.same_first)
+        ttk.Label(bar2, text="切る幅").pack(side="left", padx=(24, 4))
+        for value, label in ((True, "全ページでそろえる"), (False, "ページごと")):
+            ttk.Radiobutton(bar2, text=label, value=value, variable=self.same, takefocus=False,
+                            command=self.on_same).pack(side="left", padx=(4, 0))
+        ttk.Label(bar2, text="残す余白").pack(side="left", padx=(24, 0))
+        self.add_spin(bar2, self.keep_text, "keep", 0, self.on_keep)
+        ttk.Label(bar2, text="mm").pack(side="left")
+
+    def add_spin(self, bar, var, attr, low, func):
+        spin = ttk.Spinbox(bar, textvariable=var, from_=low, to=50, increment=0.5, width=5)
+        spin.pack(side="left", padx=(10, 4))
+        spin.bind("<Return>", lambda e: self.cv.focus_set())
+        spin.bind("<FocusOut>", lambda e: var.set(f"{getattr(self, attr):g}"))
+        var.trace_add("write", func)
+
+    def add_detail(self, right, row):
+        self.add_crop(right)
+        row = ttk.Frame(right, padding=(0, 0, 0, 6))
+        row.pack(fill="x")
+        ttk.Button(row, text="この幅を、選んだページ全部に使う", takefocus=False, command=self.spread).pack(side="left")
+        ttk.Button(row, text="全ページを自動に戻す", takefocus=False, command=self.reset_all).pack(side="left", padx=8)
+
+    def examine(self, img, dpi):
+        return find_content(img, dpi)
+
+    def arrived(self, page):
+        page["margins"], page["found"], page["angle"] = page["found"], 0.0, 0.0
+
+    def fixer(self, page):
+        crop = self.crop(page)
+        return lambda img: {"ページ": straighten(img, 0, crop)}
+
+    def preview(self, page, img):
+        return None, lambda: img
+
+    def draw_marks(self, page, area):
+        if self.after.get() and self.ready():
+            self.draw_crop(page, area)
+
+    def show_values(self):
+        self.show_crop()
+
+    # -- 切る幅 --
+    def ready(self):
+        return self.index is not None and self.pages[self.index]["level"] not in (None, "開けない")
+
+    @staticmethod
+    def dots(page):
+        """1mmの画素数。"""
+        return max(1, cut_pixels(100, page["dpi"], page["size"][1])) / 100
+
+    def spare(self, page):
+        """文字や絵にかからずに切れる幅（左, 上, 右, 下の画素数）。文字も絵もなければ None。"""
+        margins = page.get("margins")
+        if margins is None:
+            return None
+        return tuple(max(0, int(v - self.keep * self.dots(page))) for v in margins)
+
+    def refresh(self):
+        """全ページでそろえる幅を決め直してから、一覧を描く。
+
+        端まで絵がある辺は数えない。汚れなどで余白が狭く見えるページが混じっても、
+        全体が狭くならないよう、狭いほうの1割は飛ばす（そのページは、切れる所までを切る）。
+        """
+        sides = [[], [], [], []]
+        for page in self.pages:
+            for side, v in zip(sides, self.spare(page) or ()):
+                if v:
+                    side.append(v / self.dots(page))
+        self.common = tuple(sorted(side)[len(side) // 10] if side else 0.0 for side in sides)
+        super().refresh()
+        if self.index is not None and self.grab is None:
+            self.show_crop()
+
+    def crop(self, page):
+        if page["crop"]:
+            return tuple(page["crop"])
+        spare = self.spare(page)
+        if spare and not self.same.get():
+            return spare
+        same = tuple(int(v * self.dots(page)) for v in self.common)
+        if spare:
+            return tuple(map(min, same, spare))
+        # 白紙。文字のあるページと大きさがそろうように切る
+        return same if self.same.get() and page["level"] == UNKNOWN else (0, 0, 0, 0)
+
+    def changed(self, page):
+        return page["level"] not in (None, "開けない") and any(self.crop(page))
+
+    def tilted(self, page):
+        return page["level"] in (SURE, MAYBE) and max(self.spare(page)) >= self.limit * self.dots(page)
+
+    def narrow(self, page):
+        """全ページでそろえる幅まで切れず、ほかのページと大きさが2mm以上ずれる辺があるか。"""
+        if not self.same.get() or page["crop"]:
+            return False
+        return any(v - s / self.dots(page) >= 2 for v, s in zip(self.common, self.spare(page) or ()))
+
+    def choose(self, page):
+        super().choose(page)
+        page["on"] = page["on"] and (page["touched"] or not self.narrow(page))
+
+    def cuts_into(self, page):
+        """手で決めた線が、文字や絵にかかっているか。"""
+        return bool(page["crop"] and page["margins"]) and any(c > m + 1 for c, m in zip(page["crop"], page["margins"]))
+
+    def describe(self, page):
+        if page["level"] in (None, "開けない"):
+            return super().describe(page)
+        if page["saved"]:
+            return "保存済み", "#8ce99a"
+        if self.cuts_into(page):
+            return "絵や文字にかかる", "#ff8787"
+        if page["crop"]:
+            return "（手動）", "#74c0fc"
+        if page["level"] == UNKNOWN:
+            return "白紙？", "#aaa"
+        if not self.tilted(page):
+            return "余白なし", "#ddd"
+        crop, u = self.crop(page), self.dots(page)
+        text = " ".join(f"{name}{crop[i] / u:.0f}" for name, i in (("上", 1), ("下", 3), ("左", 0), ("右", 2)))
+        return (text, "#ddd") if page["level"] == SURE and not self.narrow(page) else (text + " ?", "#ffa94d")
+
+    def settle(self):
+        """そろえる幅が変わった後、選ぶページと表示を決め直す。手で変えた線はそのまま残す。"""
+        self.refresh()
+        for page in self.pages:
+            self.choose(page)
+        self.refresh()
+        self.draw_view()
+
+    def redo(self):
+        self.settle()
+        self.update_status()
+
+    def on_same(self):
+        self.redo()
+        self.cv.focus_set()
+
+    def read(self, var, low):
+        """入力欄の数値。範囲の外か、数値でなければ None。"""
+        try:
+            value = float(var.get())
+        except ValueError:
+            return None
+        return value if low <= value <= 50 else None
+
+    def on_limit(self, *_):
+        value = self.read(self.limit_text, 0.5)
+        if value is not None and value != self.limit:
+            self.limit = value
+            self.redo()
+
+    def on_keep(self, *_):
+        value = self.read(self.keep_text, 0)
+        if value is not None and value != self.keep:
+            self.keep = value
+            self.redo()
+
+    def finish(self, job):
+        super().finish(job)
+        if "failed" not in job:   # そろえる幅は、全ページを調べ終えると決まる
+            self.settle()
+
+    def on_release(self, _):
+        self.grab = None
+        self.draw_view()
+
+    def spread(self):
+        """表示中のページの切る幅を、選んだページ全部に使う。"""
+        if not self.ready():
+            return
+        page = self.pages[self.index]
+        width = [v / self.dots(page) for v in self.crop(page)]
+        chosen = [p for p in self.pages if p["on"] and p is not page]
+        if not chosen:
+            self.update_status("ほかに選んだページがありません")
+            return
+        for p in chosen:
+            crop = [round(v * self.dots(p)) for v in width]
+            for i in (0, 1):   # 小さいページでも、切り落としすぎてなくならないように
+                crop[i] = max(0, min(crop[i], p["size"][i] - 20))
+                crop[i + 2] = max(0, min(crop[i + 2], p["size"][i] - crop[i] - 20))
+            p.update(crop=crop, touched=True, saved=False)
+        over = sum(map(self.cuts_into, chosen))
+        self.refresh()
+        self.update_status(f"{len(chosen)}枚に同じ幅を使いました" + (f"。{over}枚で絵や文字にかかります" if over else ""))
+
+    def reset_all(self):
+        """手で変えた線を、全ページで自動の位置に戻す。"""
+        for page in self.pages:
+            if page["crop"]:
+                page.update(crop=None, touched=False, saved=False, on=False)
+        self.redo()
 
 
 def main():
